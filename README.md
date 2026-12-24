@@ -174,10 +174,10 @@ pip install -e .
 
 ### Quick start without the 85 GB dataset
 
-This trains, evaluates and exports on a small synthetic dataset in the STEAD layout. It checks that everything works; the scores say nothing about real earthquakes.
+This trains all three phases on a small synthetic dataset in the STEAD layout, in a few minutes on a CPU. It checks that everything works; the scores say nothing about real earthquakes.
 
 ```bash
-python scripts/make_synthetic_stead.py --output-dir data/synthetic --events 200
+python scripts/make_synthetic_stead.py --output-dir data/synthetic --events 40
 python scripts/generate_splits.py --metadata-csv data/synthetic/raw/metadata.csv --output-dir data/synthetic/splits
 python training/train.py --data-dir data/synthetic --phase all --epochs 1 --batch-size 16 --num-workers 0
 ```
