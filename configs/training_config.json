@@ -71,9 +71,13 @@
   ],
   "gradient_clip_norm": 1.0,
   "early_stopping_patience": 10,
-  "early_stopping_metric": "detection_f1",
+  "early_stopping_metric": "multitask_score",
   "mixed_precision": true,
-  "detection_pos_weight": 10.0,
+  "detection_pos_weight": "auto",
+  "risk_class_weights": "auto",
+  "p_position_range": [200, 2000],
   "huber_delta": 0.02,
+  "pick_distribution_weight": 0.2,
+  "pick_sigma_samples": 10.0,
   "keep_top_k_checkpoints": 3
 }

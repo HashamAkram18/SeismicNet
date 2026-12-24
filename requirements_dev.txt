@@ -5,5 +5,7 @@ numpy>=1.24
 scipy>=1.11
 obspy>=1.4
 h5py>=3.9
+pandas>=2.0
+matplotlib>=3.7
 pytest>=7.0
-tqdm
+pytest-xdist>=3.5

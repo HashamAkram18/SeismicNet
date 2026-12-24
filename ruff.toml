@@ -15,6 +15,7 @@ select = [
 ignore = [
     "E501",   # line too long (handled by formatter)
     "B008",   # do not perform function calls in argument defaults (common with FastAPI/pydantic patterns)
+    "RUF001", "RUF002", "RUF003",  # scientific notation such as × and – in prose
     "E741",   # ambiguous variable name (common in math/ML code: l, O, I)
 ]
 
@@ -23,7 +24,11 @@ known-first-party = ["seismic", "seismic_api", "api_config"]
 
 [lint.per-file-ignores]
 "tests/**/*.py" = ["S101"]  # allow assert in tests
-"api/tests/**/*.py" = ["S101"]
+"api/tests/**/*.py" = ["S101", "E402", "RUF012"]
+"api/seismic_api/**/*.py" = ["RUF012"]  # Django and DRF declare options as class attributes
+"tests/conftest.py" = ["E402"]
+"training/*.py" = ["E402"]  # repo root is put on sys.path first
+"scripts/*.py" = ["E402"]
 
 [format]
 quote-style = "double"
