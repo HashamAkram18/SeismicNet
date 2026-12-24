@@ -12,6 +12,7 @@ import json
 import logging
 import math
 import os
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -116,6 +117,38 @@ def best_checkpoint(checkpoint_dir: Path) -> Path:
     """Return the highest-scoring checkpoint recorded in a run directory."""
     index = json.loads((checkpoint_dir / "scores.json").read_text())
     return checkpoint_dir / max(index, key=lambda n: (index[n] is not None, index[n] or 0.0, n))
+
+
+def carry_over_best(resume: Path, ckpt: dict[str, Any], run_dir: Path, metric_key: str, keep_top_k: int = 3) -> float:
+    """Copy the best checkpoint of an interrupted run into the run that continues it.
+
+    The checkpoint being resumed (usually last.pt) is often not the best one. If the best one is
+    no longer next to it, the resumed checkpoint is copied and its own score becomes the bar.
+
+    Args:
+        resume: Path of the checkpoint being resumed.
+        ckpt: Its contents.
+        run_dir: Directory of the new run.
+        metric_key: Metric used to rank checkpoints.
+        keep_top_k: Number of epoch checkpoints to keep.
+
+    Returns:
+        Score of the copied checkpoint, which is the score new epochs have to beat.
+    """
+    source, score, epoch = resume, ckpt["val_metrics"].get(metric_key, -math.inf), ckpt["epoch"]
+    index_path = resume.parent / "scores.json"
+    if index_path.exists():
+        # Epochs after the resumed one may score higher, but they belong to a discarded branch.
+        for name, value in json.loads(index_path.read_text()).items():
+            if value == ckpt["best_metric"] and (resume.parent / name).exists():
+                source, score = resume.parent / name, value
+                epoch = torch.load(source, map_location="cpu", weights_only=True)["epoch"]
+                break
+    target = run_dir / f"epoch_{epoch:03d}.pt"
+    if source.resolve() != target.resolve():
+        shutil.copyfile(source, target)
+    _prune_checkpoints(run_dir, target.name, score, keep_top_k)
+    return score
 
 
 def load_checkpoint(

@@ -14,6 +14,7 @@ import torch
 
 from seismic.inference import SeismicInferenceEngine
 from seismic.model.seismic_net import SeismicNet
+from seismic.utils import best_checkpoint, carry_over_best
 from training import evaluate, export, train
 
 REPO = Path(__file__).resolve().parent.parent
@@ -74,6 +75,27 @@ def test_resume_same_phase_continues(train_args: list[str], phase1: Path) -> Non
     assert last["epoch"] == 2
     assert last["global_step"] == first["global_step"] * 3 // 2
     assert last["best_metric"] >= first["best_metric"]
+
+
+def test_resume_carries_over_the_best_checkpoint(phase1: Path, tmp_path: Path) -> None:
+    """Resuming from last.pt used to relabel the last weights as the best ones."""
+    old, new = tmp_path / "old", tmp_path / "new"
+    old.mkdir()
+    new.mkdir()
+    base = _load(phase1)
+    for name, epoch, score in (("epoch_000.pt", 0, 0.9), ("last.pt", 1, 0.4)):
+        torch.save({**base, "epoch": epoch, "val_metrics": {"m": score}, "best_metric": 0.9}, old / name)
+    (old / "scores.json").write_text(json.dumps({"epoch_000.pt": 0.9}))
+
+    assert carry_over_best(old / "last.pt", _load(old / "last.pt"), new, "m") == 0.9
+    assert _load(best_checkpoint(new))["epoch"] == 0
+
+    # Without the best file, the bar drops to the score of what was actually copied.
+    (old / "epoch_000.pt").unlink()
+    other = tmp_path / "other"
+    other.mkdir()
+    assert carry_over_best(old / "last.pt", _load(old / "last.pt"), other, "m") == 0.4
+    assert _load(best_checkpoint(other))["epoch"] == 1
 
 
 def test_next_phase_restarts_epochs(train_args: list[str], phase1: Path) -> None:

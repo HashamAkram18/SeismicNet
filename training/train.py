@@ -38,7 +38,14 @@ from seismic.dataset import get_dataloader
 from seismic.loss import TASKS, SeismicLoss, resolve_class_weights
 from seismic.metrics import SeismicMetrics
 from seismic.model.seismic_net import SeismicNet
-from seismic.utils import best_checkpoint, load_checkpoint, load_config, save_checkpoint, validate_config_version
+from seismic.utils import (
+    best_checkpoint,
+    carry_over_best,
+    load_checkpoint,
+    load_config,
+    save_checkpoint,
+    validate_config_version,
+)
 from training.tracking import Tracker
 
 logger = logging.getLogger("training.train")
@@ -329,9 +336,10 @@ def train_phase(args: argparse.Namespace, phase_id: int, resume: Path | None) ->
 
     failed = True
     try:
-        if same_phase and math.isfinite(best_metric):
-            # Keep the earlier best reachable from the new run directory.
-            save(ckpt["epoch"], ckpt["val_metrics"])
+        if same_phase:
+            best_metric = carry_over_best(
+                resume, ckpt, tracker.run_dir, metric_key, training_config["keep_top_k_checkpoints"]
+            )
         for epoch in range(start_epoch, epochs):
             t0 = time.perf_counter()
             train_metrics, global_step = train_one_epoch(
