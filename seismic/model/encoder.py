@@ -6,6 +6,7 @@ Architecture defined in docs/03_model_architecture.md § encoder.py.
 Input: [B, 3, 3000]
 Output: (sequence_features [B, 256, 375], pooled_features [B, 256])
 """
+
 from __future__ import annotations
 
 import torch
@@ -139,9 +140,7 @@ class SeismicEncoder(nn.Module):
         stage_strides = [1, 2, 2, 1]
         self.stages = nn.ModuleList()
         in_ch = stem_ch
-        for i, (out_ch, n_blocks, k, s) in enumerate(
-            zip(stage_ch, stage_blocks, stage_kernels, stage_strides)
-        ):
+        for out_ch, n_blocks, k, s in zip(stage_ch, stage_blocks, stage_kernels, stage_strides, strict=True):
             blocks = []
             for j in range(n_blocks):
                 stride = s if j == 0 else 1  # stride only on first block of each stage
@@ -181,7 +180,6 @@ class SeismicEncoder(nn.Module):
             x = stage(x)
 
         # x is now [B, 256, 375]
-        sequence_features = x
 
         # Transformer: permute to [B, 375, 256]
         x = x.permute(0, 2, 1)  # [B, 375, 256]

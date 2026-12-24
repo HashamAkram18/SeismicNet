@@ -1,17 +1,14 @@
 """API views for seismic analysis endpoints."""
+
 from __future__ import annotations
 
 import json
 import logging
-import tempfile
 import uuid
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 from django.conf import settings
-from django.http import JsonResponse
 from rest_framework import status
 from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.request import Request
@@ -20,12 +17,6 @@ from rest_framework.views import APIView
 
 from seismic_api.inference import get_engine
 from seismic_api.models import SeismicJob
-from seismic_api.serializers import (
-    ErrorResponseSerializer,
-    HealthResponseSerializer,
-    JobResponseSerializer,
-    AnalyzeResponseSerializer,
-)
 from seismic_api.tasks import run_seismic_analysis
 from seismic_api.validators import (
     validate_mseed_file,
@@ -69,7 +60,11 @@ class AnalyzeView(APIView):
 
     def post(self, request: Request) -> Response:
         """Accept mseed upload and return job_id."""
-        logger.info("Analyze request received: filename=%s, size=%s", request.FILES.get("mseed_file", "N/A"), getattr(request.FILES.get("mseed_file"), "size", "N/A"))
+        logger.info(
+            "Analyze request received: filename=%s, size=%s",
+            request.FILES.get("mseed_file", "N/A"),
+            getattr(request.FILES.get("mseed_file"), "size", "N/A"),
+        )
 
         # Validate mseed file
         mseed_file = request.FILES.get("mseed_file")
@@ -112,7 +107,7 @@ class AnalyzeView(APIView):
             pa_error = validate_p_arrival(p_arrival_sample)
             if pa_error is not None:
                 return Response(
-                    {"error": pa_error, "detail": f"p_arrival_sample out of range", "job_id": None},
+                    {"error": pa_error, "detail": "p_arrival_sample out of range", "job_id": None},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
@@ -138,11 +133,17 @@ class AnalyzeView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # Use user-provided p_arrival_sample if given, else detected
+        # Without a P-arrival the engine scans the whole record for the best window
         final_p_arrival = p_arrival_sample if p_arrival_sample is not None else detected_p_arrival
-        if final_p_arrival is None:
-            final_p_arrival = engine._preprocessing_config.get("p_arrival_sample_index", 1000)
-            warnings.append("No P-arrival provided or detected; using default")
+        if final_p_arrival is not None and final_p_arrival >= waveform.shape[1]:
+            return Response(
+                {
+                    "error": "invalid_p_arrival",
+                    "detail": f"p_arrival_sample must be below the record length ({waveform.shape[1]} samples)",
+                    "job_id": None,
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         # Create job
         job = SeismicJob(
@@ -154,19 +155,17 @@ class AnalyzeView(APIView):
         job.save()
         logger.info("Job created: %s (file=%s)", job.job_id, mseed_file.name)
 
-        # Save waveform to temp file for Celery task
-        tmp_dir = Path(tempfile.gettempdir()) / "seismic_jobs"
-        tmp_dir.mkdir(exist_ok=True)
-        waveform_path = str(tmp_dir / f"{job.job_id}.npy")
+        # The worker may run in another container, so this directory must be shared with it
+        job_dir = Path(settings.JOB_DATA_DIR)
+        job_dir.mkdir(parents=True, exist_ok=True)
+        waveform_path = job_dir / f"{job.job_id}.npy"
         np.save(waveform_path, waveform)
-
-        # Store metadata for the task
-        input_metadata = {
-            "waveform_path": waveform_path,
+        job.result = {
+            "waveform_path": str(waveform_path),
             "sampling_rate": sampling_rate,
             "p_arrival_sample": final_p_arrival,
+            "warnings": warnings,
         }
-        job.result = json.dumps(input_metadata)
         job.save(update_fields=["result"])
 
         # Dispatch Celery task
@@ -219,6 +218,7 @@ class JobStatusView(APIView):
             "preprocessing_config_version": preprocessing_config_version,
             "results": result_data,
             "warnings": warnings,
+            "error_detail": job.error_detail,
         }
 
         return Response(data, status=status.HTTP_200_OK)

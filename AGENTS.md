@@ -66,10 +66,12 @@ Changing the order requires bumping `preprocessing_config.json:schema_version` a
 - Encoder output: `sequence_features [B, 256, 375]` AND `pooled_features [B, 256]`
 - Phase picking head reads from `sequence_features` — NOT from `pooled_features`
 - Detection, magnitude, risk heads read from `pooled_features`
-- Magnitude head receives `concat([pooled_features, pgv]) = [B, 257]` as input
+- Magnitude and risk heads receive `concat([pooled_features, normalized log pgv]) = [B, 257]` as input
 - Training has 3 phases: Tasks A+B → Tasks A+B+C → Tasks A+B+C+D
 - Optimizer resets (fresh AdamW + LR scheduler warmup) at every phase boundary
-- Quantization: ResNet Conv1d + Linear layers only — Transformer stays float32
+- Training places P at a random window position; inference re-centres P at sample 1000
+- STEAD waveforms are raw counts, `(6000, 3)`, one dataset per trace name
+- Export writes plain weights; TorchScript is an optional extra
 
 ---
 
@@ -95,7 +97,8 @@ Changing the order requires bumping `preprocessing_config.json:schema_version` a
 ## Hard Rules for the Agent
 
 - Never reimplement signal processing outside `preprocessing.py`
-- Never split data by random sample — always split by event ID
+- Never split data by random sample — always split by earthquake (`source_id`)
+- Never augment or pad earthquake and noise windows differently — it leaks the label
 - Never apply augmentation to val or test splits
 - Never commit HDF5 files, `.pt` checkpoints, or `exported_models/` to git
 - Never hardcode loss weights, learning rates, or threshold values in source code — always read from config

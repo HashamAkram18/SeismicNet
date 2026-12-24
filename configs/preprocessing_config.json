@@ -12,6 +12,7 @@
   "normalization_strategy": "per_trace_zscore",
   "pgv_extraction": "peak_abs_velocity_before_norm",
   "detrend_type": "linear",
+  "waveform_units": "counts",
   "channels": ["E", "N", "Z"],
   "label_schema_version": "1.0.0"
 }

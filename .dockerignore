@@ -11,6 +11,7 @@ mlflow/
 
 graphify-out/
 logs/
+api/sent_emails/
 .pytest_cache/
 
 *.sqlite3

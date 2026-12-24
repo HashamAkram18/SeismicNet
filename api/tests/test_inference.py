@@ -3,6 +3,7 @@
 All tests mock the actual model to avoid needing a real checkpoint.
 Creates tiny dummy artifacts for engine loading tests.
 """
+
 from __future__ import annotations
 
 import json
@@ -38,13 +39,12 @@ def _tiny_config() -> dict:
 
 def _create_dummy_artifact(artifact_dir: Path) -> None:
     """Create a minimal dummy artifact bundle for testing."""
-    # Create and script a tiny model
+    # Create a tiny model
     model_config = _tiny_config()
     model = SeismicNet(model_config)
     model.eval()
 
-    scripted = torch.jit.script(model)
-    scripted.save(str(artifact_dir / "model_scripted.pt"))
+    torch.save(model.state_dict(), artifact_dir / "model_weights.pt")
 
     # Write configs
     preprocess_config = {
@@ -106,7 +106,7 @@ class TestEngineLoading:
             SeismicInferenceEngine("/nonexistent/path")
 
     def test_engine_missing_model_file(self) -> None:
-        """Engine raises FileNotFoundError for missing model_scripted.pt."""
+        """Engine raises FileNotFoundError for missing model weights."""
         from seismic_api.inference import SeismicInferenceEngine
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -119,7 +119,7 @@ class TestEngineLoading:
             with open(artifact_dir / "label_schema.json", "w") as f:
                 json.dump({"risk_classes": ["low"]}, f)
 
-            with pytest.raises(FileNotFoundError, match="model_scripted.pt"):
+            with pytest.raises(FileNotFoundError, match=r"model_weights\.pt"):
                 SeismicInferenceEngine(str(artifact_dir))
 
 

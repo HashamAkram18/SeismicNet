@@ -84,10 +84,14 @@ All training hyperparameters must be read from this file. The agent must never h
   ],
   "gradient_clip_norm": 1.0,
   "early_stopping_patience": 10,
-  "early_stopping_metric": "detection_f1",
+  "early_stopping_metric": "multitask_score",
   "mixed_precision": true,
-  "detection_pos_weight": 10.0,
+  "detection_pos_weight": "auto",
+  "risk_class_weights": "auto",
+  "p_position_range": [200, 2000],
   "huber_delta": 0.02,
+  "pick_distribution_weight": 0.2,
+  "pick_sigma_samples": 10.0,
   "keep_top_k_checkpoints": 3
 }
 ```
@@ -114,7 +118,11 @@ python training/train.py \
   --resume checkpoints/run_abc/epoch_12.pt   # optional
 ```
 
-The `--phase` argument selects which phase config block from `training_config.json` to use. A new MLflow run is created per phase — they are linked by a `parent_run_id` tag on phases 2 and 3.
+`--phase` takes 1, 2, 3 or `all`; `all` runs the three phases in a row, each starting from the best checkpoint of the one before. A new run is created per phase, tagged with `parent_run_id`. Config paths default to `configs/`. `--epochs`, `--batch-size` and `--num-workers` override the config.
+
+`--resume` depends on the checkpoint: one from the **same phase** continues it (weights, optimizer, schedule, scaler, early stopping), so use `last.pt` after an interruption; one from an **earlier phase** loads the weights only and starts at epoch 0.
+
+Metrics are always written to `<run dir>/metrics.jsonl`, and to MLflow as well when `--mlflow-uri` is given.
 
 ### train.py execution order
 
@@ -126,10 +134,10 @@ The agent must implement `train.py` to execute in exactly this order:
 4. **Build dataset and DataLoader**: training split with `augment=True`, val split with `augment=False`
 5. **Instantiate model**: `SeismicNet` from `model_config.json`
 6. **If `--resume`**: load checkpoint, restore model weights and optimizer state; log resumed epoch as MLflow param
-7. **Instantiate optimizer and scheduler**: fresh instances at the start of every phase (even when resuming within a phase, reset the scheduler to warmup start)
+7. **Instantiate optimizer and scheduler**: fresh at the start of every phase, restored when resuming within a phase
 8. **Instantiate `SeismicLoss`**: with phase-specific weights from config
 9. **Training loop**: see below
-10. **On loop completion**: run `evaluate.py` logic on test split; log final test metrics to MLflow
+10. **On loop completion**: check the phase gate and log a warning if it is not met. The test split is only scored by `evaluate.py`
 
 ### Training loop — per epoch
 
@@ -186,7 +194,7 @@ The agent must implement `utils.save_checkpoint()` that:
    }
    ```
 3. Copies `preprocessing_config.json` into the same checkpoint directory
-4. Keeps only the top-K checkpoints by `detection_f1` (K from `training_config.json:keep_top_k_checkpoints`)
+4. Keeps the top-K checkpoints by `early_stopping_metric`, plus `last.pt` for resuming
 5. Logs the checkpoint path as an MLflow artifact
 
 Loading a checkpoint (`utils.load_checkpoint()`) must validate that `preprocessing_config_version` in the checkpoint matches the current `preprocessing_config.json`. Raise a hard error if they differ.
@@ -197,7 +205,7 @@ The agent must instantiate `torch.cuda.amp.GradScaler` at the start of training.
 
 ### Early stopping
 
-Monitor `detection_f1` on the validation set. If it does not improve for `patience=10` consecutive epochs, stop the current phase. Log the stopping epoch to MLflow. Do not apply early stopping across phases — only within a phase.
+Monitor `training_config.json:early_stopping_metric` on the validation set. If it does not improve for `patience=10` consecutive epochs, stop the current phase. Log the stopping epoch to MLflow. Do not apply early stopping across phases — only within a phase.
 
 ---
 
@@ -270,15 +278,15 @@ The agent must implement a standalone script for running evaluation on the test 
 ```
 python training/evaluate.py \
   --checkpoint checkpoints/run_abc/epoch_045.pt \
-  --preprocessing-config configs/preprocessing_config.json \
   --data-dir data/ \
-  --output-dir eval_results/ \
+  --split val \
+  --output-dir eval_results/val \
   --mlflow-uri http://localhost:5000
 ```
 
 This script:
 1. Loads checkpoint and validates preprocessing config version match
-2. Runs full test split through the model in `eval()` mode, no augmentation
+2. Runs the chosen split (`--split val` for threshold tuning, `--split test` for final scores) through the model in `eval()` mode, no augmentation
 3. Computes all metrics from `seismic/metrics.py`
 4. Saves per-sample predictions to `eval_results/predictions.csv` (event_id, all predictions, all labels)
 5. Saves the confusion matrix to `eval_results/confusion_matrix.json`
@@ -295,7 +303,7 @@ This script converts a trained checkpoint into the artifact bundle that Django R
 ```
 python training/export.py \
   --checkpoint checkpoints/run_abc/epoch_045.pt \
-  --preprocessing-config configs/preprocessing_config.json \
+  --val-predictions eval_results/val/predictions.csv \
   --output-dir exported_models/seismic_v1/ \
   --benchmark
 ```
@@ -311,20 +319,15 @@ Using the validation split predictions from `evaluate.py` output (must be run fi
 **Step 3 — Strip training artifacts**
 Create a clean `state_dict` containing only model weights. No optimizer state, no scheduler state, no epoch info.
 
-**Step 4 — Selective quantization**
-Apply `torch.quantization.quantize_dynamic` to the ResNet Conv1d and Linear layers only. The Transformer encoder layers must remain in float32 due to softmax numerical sensitivity.
+**Step 4 — Save the weights**
+`model_weights.pt` is a plain state dict. The inference server rebuilds `SeismicNet` from `model_config.json`, so the bundle loads on any PyTorch version.
 
-Specifically:
-```python
-quantized_model = torch.quantization.quantize_dynamic(
-    model,
-    qconfig_spec={nn.Linear, nn.Conv1d},   # only these layer types
-    dtype=torch.qint8
-)
-```
+**Step 5 — TorchScript (when available)**
+`torch.jit.script` output is added as `model_scripted.pt`. PyTorch 2.16 has removed `torch.jit.script` and `torch.jit.load`; there the step is skipped. Never use `torch.jit.trace`.
 
-**Step 5 — TorchScript**
-Apply `torch.jit.script(quantized_model)`. If scripting fails due to type annotations, fix the annotations in the model code — do not fall back to `torch.jit.trace`. Trace does not handle control flow (the `active_tasks` argument) correctly.
+Both files are loaded back and must reproduce the checkpoint's outputs.
+
+Quantization is not applied. `quantize_dynamic` does not support `Conv1d`, where nearly all the time goes, and it did quantize the Transformer, which these docs ruled out.
 
 **Step 6 — Benchmark on CPU**
 Run 100 forward passes on CPU with a batch of 1 (single waveform inference — the inference scenario). Measure:
@@ -343,7 +346,8 @@ If targets are not met, log the benchmark results and raise a warning — do not
 Write to `output-dir/`:
 ```
 exported_models/seismic_v1/
-├── model_scripted.pt              # TorchScript + quantized model
+├── model_weights.pt               # State dict, used by the inference engine
+├── model_scripted.pt              # TorchScript copy, if this PyTorch supports it
 ├── preprocessing_config.json     # Identical copy from training
 ├── model_config.json             # With tuned detection_threshold
 ├── label_schema.json             # Risk class names and indices
@@ -353,7 +357,7 @@ exported_models/seismic_v1/
 The version string in `preprocessing_config.json:schema_version` and `model_config.json:schema_version` must match. The export script must assert this before writing.
 
 **Step 8 — Smoke test**
-Construct a synthetic waveform (random noise, shape `[1, 3, 3000]`) and run it through the exported `model_scripted.pt`. Assert that:
+Construct a synthetic waveform (random noise, shape `[1, 3, 3000]`) and run it through the exported model. Assert that:
 - All four output keys are present
 - No NaN values in any output
 - Detection output is in [0, 1] after sigmoid

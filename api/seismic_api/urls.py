@@ -1,4 +1,5 @@
 """URL configuration for seismic_api."""
+
 from django.urls import path
 
 from seismic_api import views

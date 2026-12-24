@@ -1,4 +1,5 @@
 """URL configuration for authentication endpoints."""
+
 from django.urls import path
 
 from seismic_api.auth_views import (

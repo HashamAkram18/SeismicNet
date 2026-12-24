@@ -113,7 +113,7 @@ Attention pointer mechanism:
 P-pick output:
   p_weights = Softmax(Linear(256→64→1) per timestep) [B, 375]
   p_pick = sum(p_weights * position_index_normalized) → [B, 1] scalar
-  position_index_normalized = torch.linspace(0, 1, 375)
+  position_index_normalized = torch.arange(375) / 375
 
 S-pick output:
   Separate identical attention pointer for S-wave
@@ -123,6 +123,8 @@ Output: [B, 2]   (p_pick_normalized, s_pick_normalized)
 Both values are in [0, 1] representing position within the 3000-sample window.
 ```
 
+At inference only the 5 steps on each side of the highest peak are averaged (`model_config.json:pick_decode_radius`). A plain soft argmax averages over the whole window, so a small second peak drags the pick away from the first. `position_index_normalized` is `i / 375`: encoder step `i` is centred on sample `8 i`.
+
 This "soft argmax" / differentiable pointer design allows gradient flow through the pick position without a hard argmax. The agent must implement this pattern — not a simple linear regression from the pooled vector.
 
 At inference, convert normalized pick back to sample index:
@@ -131,7 +133,7 @@ At inference, convert normalized pick back to sample index:
 ### Task C — MagnitudeHead
 
 ```
-Input: concat([pooled_features [B, 256], pgv [B, 1]]) → [B, 257]
+Input: concat([pooled_features [B, 256], BatchNorm(log10(pgv)) [B, 1]]) → [B, 257]
 Linear(257, 64) → ReLU → Dropout(0.1) → Linear(64, 1)
 Output: magnitude_pred [B, 1]   (raw value — trained on log10(Ml + 1) scale)
 ```
@@ -143,11 +145,13 @@ The PGV scalar concatenation is mandatory. Without it the head must infer magnit
 ### Task D — RiskHead
 
 ```
-Input: pooled_features [B, 256]
-Linear(256, 64) → ReLU → Dropout(0.1) → Linear(64, 4)
+Input: concat([pooled_features [B, 256], BatchNorm(log10(pgv)) [B, 1]]) → [B, 257]
+Linear(257, 64) → ReLU → Dropout(0.1) → Linear(64, 4)
 Output: logits [B, 4]   (softmax applied in loss)
 Classes: {0: low, 1: moderate, 2: high, 3: critical}
 ```
+
+The risk label is a function of magnitude and depth, so the head needs the amplitude as much as the magnitude head does. `model_config.json:risk_use_pgv: false` turns this off.
 
 At inference, apply `torch.softmax()` to get class probabilities. Return both the argmax class and the full probability vector — the API consumer needs confidence scores, not just the class label.
 
@@ -171,10 +175,10 @@ The `active_tasks` argument controls which heads are executed. During Phase 1 tr
 Return dict keys (only keys for active tasks are populated):
 ```python
 {
-    "detection": Tensor[B, 1],        # logits
-    "phase_pick": Tensor[B, 2],       # normalized pick positions
-    "magnitude": Tensor[B, 1],        # log-scale magnitude
-    "risk": Tensor[B, 4],             # class logits
+    "detection": Tensor[B, 1],  # logits
+    "phase_pick": Tensor[B, 2],  # normalized pick positions
+    "magnitude": Tensor[B, 1],  # log-scale magnitude
+    "risk": Tensor[B, 4],  # class logits
 }
 ```
 
@@ -184,33 +188,15 @@ Return dict keys (only keys for active tasks are populated):
 
 ### Per-task loss functions
 
-**Task A — Detection loss**
-```
-BCEWithLogitsLoss(pos_weight=tensor([10.0]))
-```
-`pos_weight=10.0` compensates for the ~50% noise rate in STEAD. This value must be treated as a hyperparameter in `training_config.json` and not hardcoded.
+**Masking.** Noise windows are excluded from Tasks B, C and D, and so is any sample whose own label is unknown. Excluded rows are removed before the loss is computed. Multiplying by zero afterwards does not work: noise labels are NaN and -1, `NaN * 0` is `NaN`, and class -1 raises.
 
-**Task B — Phase pick loss**
-```
-HuberLoss(delta=0.02, reduction='mean')
-Applied only on seismic windows (is_noise == False)
-Applied only to the p_pick output in Phase 1; both p and s picks from Phase 2 onward
-```
-`delta=0.02` corresponds to ~60 samples (0.6 seconds) at the normalized scale — anything larger than this is treated as a linear penalty rather than quadratic. Robust to catalog labeling errors.
+**Task A — Detection**: `BCEWithLogitsLoss(pos_weight)`. `detection_pos_weight: "auto"` uses noise / earthquake counts from the training split (about 0.2 for STEAD). `pos_weight` multiplies the *earthquake* class, which is already the majority, so the earlier value of 10 made the imbalance worse.
 
-**Task C — Magnitude loss**
-```
-MSELoss(reduction='mean')
-Applied on log10(label_magnitude + 1) vs model output
-Applied only on seismic windows (is_noise == False)
-```
+**Task B — Phase pick**: `HuberLoss(delta=0.02) / delta`, plus `pick_distribution_weight` times the cross-entropy between the pick distribution and a Gaussian of `pick_sigma_samples` around the true pick. Dividing by delta gives large errors a gradient of 1; undivided it is 0.02 and the task is practically ignored next to detection.
 
-**Task D — Risk classification loss**
-```
-CrossEntropyLoss(weight=class_weights)
-class_weights: inverse frequency weights computed from training split label distribution
-Applied only on seismic windows (is_noise == False)
-```
+**Task C — Magnitude**: MSE between the output and `log10(label_magnitude + 1)`. The dataset provides raw Ml; `seismic/labels.py` holds the transform and its inverse.
+
+**Task D — Risk**: cross-entropy. `risk_class_weights: "auto"` uses inverse square-root class frequencies, capped at 10x.
 
 ### Loss combiner
 
@@ -222,12 +208,7 @@ The agent must implement a `SeismicLoss` class that:
 4. Returns a dict of individual losses AND the weighted sum
 
 ```python
-total_loss = (
-    w_detection * loss_A +
-    w_phase_pick * loss_B +
-    w_magnitude * loss_C +
-    w_risk * loss_D
-)
+total_loss = w_detection * loss_A + w_phase_pick * loss_B + w_magnitude * loss_C + w_risk * loss_D
 ```
 
 Loss weights per training phase (from `training_config.json`):
@@ -279,6 +260,11 @@ risk_confusion_matrix  list[list[int]]    # 4×4, logged as MLflow artifact
 risk_critical_recall   float              # recall on class 3 (critical) — most important operationally
 ```
 
+### Checkpoint selection
+`multitask_score` is the mean of one 0-1 score per active task: detection F1, share of picks within 0.5 s, 1 - magnitude MAE (floored at 0), and risk macro F1. Early stopping and top-K checkpoints use it. Detection F1 alone saturates early and would stop phases 2 and 3 before magnitude and risk are learned.
+
+Metrics of tasks that were not evaluated are left out rather than reported as 0.
+
 All metrics except `risk_confusion_matrix` must be logged as scalar MLflow metrics at epoch end. The confusion matrix is logged as a JSON artifact.
 
 ---
@@ -302,6 +288,8 @@ All metrics except `risk_confusion_matrix` must be logged as scalar MLflow metri
   "head_hidden_dim": 64,
   "head_dropout": 0.1,
   "pooling_dropout": 0.2,
+  "pick_decode_radius": 5,
+  "risk_use_pgv": true,
   "detection_threshold": 0.5,
   "risk_classes": ["low", "moderate", "high", "critical"]
 }

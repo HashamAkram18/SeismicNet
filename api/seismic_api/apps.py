@@ -1,4 +1,5 @@
 """Django AppConfig for seismic_api — loads model on startup."""
+
 from __future__ import annotations
 
 import logging
@@ -35,13 +36,12 @@ class SeismicApiConfig(AppConfig):
             try:
                 from seismic_api.inference import get_engine
 
-                engine = get_engine(artifact_dir)
+                get_engine(artifact_dir)
                 logger.info("Inference engine loaded successfully from %s", artifact_dir)
             except Exception as e:
                 logger.error("Failed to load inference engine: %s", e)
         else:
             logger.warning(
-                "ARTIFACT_DIR not set or does not exist: %s. "
-                "Model not loaded. /api/v1/health/ will return 503.",
+                "ARTIFACT_DIR not set or does not exist: %s. Model not loaded. /api/v1/health/ will return 503.",
                 artifact_dir,
             )
