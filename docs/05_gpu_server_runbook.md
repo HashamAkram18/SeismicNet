@@ -287,14 +287,16 @@ python training/train.py \
 
 ---
 
-## 6. Evaluate on Test Split
+## 6. Evaluate
+
+Run it once with `--split val` (the export step tunes the detection threshold on those predictions) and once with `--split test` for the final scores.
 
 ```bash
 python training/evaluate.py \
   --checkpoint checkpoints/run_<RUN_ID>/epoch_<BEST>.pt \
-  --preprocessing-config configs/preprocessing_config.json \
   --data-dir data/ \
-  --output-dir eval_results/ \
+  --split val \
+  --output-dir eval_results/val \
   --mlflow-uri http://localhost:5000
 ```
 
@@ -305,7 +307,7 @@ python training/evaluate.py \
 ```bash
 python training/export.py \
   --checkpoint checkpoints/run_<RUN_ID>/epoch_<BEST>.pt \
-  --preprocessing-config configs/preprocessing_config.json \
+  --val-predictions eval_results/val/predictions.csv \
   --output-dir exported_models/seismic_v1/ \
   --benchmark
 ```
@@ -313,7 +315,8 @@ python training/export.py \
 Produces:
 ```
 exported_models/seismic_v1/
-├── model_scripted.pt
+├── model_weights.pt
+├── model_scripted.pt        (only if this PyTorch supports TorchScript)
 ├── preprocessing_config.json
 ├── model_config.json
 ├── label_schema.json
@@ -338,6 +341,10 @@ rsync -avz user@gpu-server-address:~/seismic_ml/eval_results/ ./eval_results/
 ---
 
 ## Troubleshooting
+
+### Interrupted Training
+
+Run the same command again with `--resume checkpoints/run_<RUN_ID>/last.pt`.
 
 ### Out of Memory (OOM)
 

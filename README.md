@@ -35,7 +35,7 @@ SeismicNet is a multi-task deep learning system designed for real-time seismic r
 | **Detection** | Event vs. noise classification | Pooled features |
 | **Phase Picking** | P-wave and S-wave arrival times | Sequence features |
 | **Magnitude Estimation** | Event magnitude (regression) | Pooled features + PGV |
-| **Risk Classification** | Structural damage risk class | Pooled features |
+| **Risk Classification** | Structural damage risk class | Pooled features + PGV |
 
 The model is trained on GPU over SSH and served on CPU via a Django REST API with JWT authentication, asynchronous job processing, and Swagger/ReDoc documentation.
 
@@ -45,7 +45,8 @@ The model is trained on GPU over SSH and served on CPU via a Django REST API wit
 - Event-level data splitting (70/15/15 train/val/test) to prevent station leakage
 - Three-phase training schedule (A+B, then A+B+C, then A+B+C+D) with fresh optimizer resets
 - Noise-aware loss masking (noise windows suppress phase picking, magnitude, and risk losses)
-- TorchScript export with optional quantization for CPU inference
+- Portable weights export (plus TorchScript where PyTorch still supports it)
+- Command-line inference on MiniSEED files of any length, sampling rate or component count
 - Async REST API with Celery job queue and Redis broker
 
 ---
@@ -85,7 +86,7 @@ sequence_features     |      |      |      |
 - Outputs both `sequence_features [B, 256, 375]` and `pooled_features [B, 256]`
 - PhasePickHead reads from sequence features using soft-argmax attention pointer
 - Detection, Magnitude, and Risk heads read from pooled features
-- Magnitude head receives `concat([pooled_features, pgv]) = [B, 257]`
+- Magnitude and Risk heads also receive the peak amplitude (log-scaled and normalized), `[B, 257]`
 
 **Training phases:**
 1. Tasks A + B (Detection + Phase Picking)
@@ -116,13 +117,16 @@ seismic_ml/
 │   │   ├── encoder.py              # ResNet stem + stages + Transformer
 │   │   ├── heads.py                # Detection, PhasePick, Magnitude, Risk heads
 │   │   └── seismic_net.py          # Assembler (shared encoder + 4 heads)
+│   ├── inference.py                # Inference engine shared by the API and the CLI
+│   ├── labels.py                   # Risk labels and the magnitude transform
 │   ├── loss.py                     # Per-task losses with noise masking
 │   ├── metrics.py                  # Per-task evaluation metrics
 │   └── utils.py                    # Checkpoint save/load, config loaders
 ├── training/
 │   ├── train.py                    # CLI training entry point
 │   ├── evaluate.py                 # Standalone test-set evaluation
-│   └── export.py                   # TorchScript export + quantization
+│   ├── export.py                   # Checkpoint -> deployable bundle
+│   └── tracking.py                 # Local and MLflow metric logging
 ├── api/
 │   ├── api_config/                 # Django project (settings, urls, wsgi, celery)
 │   ├── seismic_api/                # REST API app (views, inference, auth, tasks)
@@ -155,6 +159,12 @@ conda env create -f environment.yml
 conda activate seismicnet
 ```
 
+**Development environment (CPU):**
+
+```bash
+pip install -r requirements_dev.txt
+```
+
 **API server environment:**
 
 ```bash
@@ -162,9 +172,23 @@ cd api
 pip install -e .
 ```
 
+### Quick start without the 85 GB dataset
+
+This trains, evaluates and exports on a small synthetic dataset in the STEAD layout. It checks that everything works; the scores say nothing about real earthquakes.
+
+```bash
+python scripts/make_synthetic_stead.py --output-dir data/synthetic --events 200
+python scripts/generate_splits.py --metadata-csv data/synthetic/raw/metadata.csv --output-dir data/synthetic/splits
+python training/train.py --data-dir data/synthetic --phase all --epochs 1 --batch-size 16 --num-workers 0
+```
+
 ### Download the STEAD Dataset
 
-Place the STEAD HDF5 files in `data/raw/`. The dataset contains 1.2M seismic samples at 100 Hz with 3 components (E, N, Z).
+Get the chunks from the [STEAD repository](https://github.com/smousavi05/STEAD) and place them in `data/raw/` as `*.hdf5`, with the metadata as `data/raw/metadata.csv`. If you download single chunks, merge their CSV files into that one file. Include chunk 1: it is the only one with noise, and detection cannot be trained without it. Then create the splits:
+
+```bash
+python scripts/generate_splits.py --metadata-csv data/raw/metadata.csv --output-dir data/splits
+```
 
 ---
 
@@ -175,7 +199,7 @@ Place the STEAD HDF5 files in `data/raw/`. The dataset contains 1.2M seismic sam
 All signal processing is centralized in `seismic/preprocessing.py`. This pipeline is frozen and changing the order requires bumping `schema_version` in the config and retraining from scratch.
 
 1. **Validate sampling rate** -- assert 100 Hz, raise `ValueError` if not
-2. **Sub-window extraction** -- P-arrival centered at sample index 1000
+2. **Sub-window extraction** -- 3000 samples around an anchor. Inference puts P at sample 1000; training varies its position so the picker has to find it
 3. **Detrend** -- linear detrend per channel (`scipy.signal.detrend`)
 4. **Taper** -- 5% cosine taper, both ends, per channel
 5. **Bandpass filter** -- 1--45 Hz, Butterworth order 4, zero-phase (`sosfiltfilt`)
@@ -184,13 +208,13 @@ All signal processing is centralized in `seismic/preprocessing.py`. This pipelin
 
 ### Data Splits
 
-Splits are performed by **event ID** (not by random sample) to prevent station leakage:
+Splits are performed by **earthquake** (`source_id`), so recordings of one earthquake at different stations never end up in both train and test:
 
 - Train: 70%
 - Validation: 15%
 - Test: 15%
 
-Split files are stored in `data/splits/` and reference event IDs from the STEAD dataset.
+Split files are stored in `data/splits/` and list STEAD trace names.
 
 ### Risk Labels
 
@@ -210,11 +234,12 @@ Structural damage risk classes are derived from magnitude and depth:
 ### Run Training
 
 ```bash
-python training/train.py \
-  --config configs/training_config.json \
-  --data-dir data/ \
-  --splits-dir data/splits
+python training/train.py --data-dir data/ --output-dir checkpoints/ --phase all
 ```
+
+`--phase all` runs the three phases in a row. To run them one at a time, pass `--phase 1`, then `--phase 2 --resume <best phase 1 checkpoint>`, and so on. To continue an interrupted run, repeat its command with `--resume checkpoints/run_<id>/last.pt`.
+
+Each run directory holds the best checkpoints, `last.pt`, `params.json` and `metrics.jsonl`.
 
 ### Training Configuration
 
@@ -228,7 +253,7 @@ Training is controlled by `configs/training_config.json`, which specifies:
 
 ### MLflow Tracking
 
-Experiments are tracked with MLflow. Metrics, parameters, and checkpoints are logged automatically during training.
+Add `--mlflow-uri http://localhost:5000` to also log to MLflow. If the MLflow server goes down during a run, training continues and the local files stay complete.
 
 ### Checkpointing
 
@@ -238,26 +263,34 @@ Every checkpoint save also writes `preprocessing_config.json` into the same dire
 
 ## Evaluation and Export
 
-### Evaluate on Test Set
+### Evaluate
 
 ```bash
-python training/evaluate.py \
-  --checkpoint checkpoints/best.pt \
-  --data-dir data/ \
-  --splits-dir data/splits
+python training/evaluate.py --checkpoint checkpoints/run_<id>/epoch_045.pt \
+  --data-dir data/ --split val --output-dir eval_results/val     # used to tune the threshold
+python training/evaluate.py --checkpoint checkpoints/run_<id>/epoch_045.pt \
+  --data-dir data/ --split test --output-dir eval_results/test   # final scores
 ```
 
-### Export to TorchScript
+Writes `metrics.json`, `predictions.csv` (one row per trace) and `confusion_matrix.json`.
+
+### Export
 
 ```bash
-python training/export.py \
-  --checkpoint checkpoints/best.pt \
-  --output-dir exported_models/seismic_v1
+python training/export.py --checkpoint checkpoints/run_<id>/epoch_045.pt \
+  --val-predictions eval_results/val/predictions.csv \
+  --output-dir exported_models/seismic_v1 --benchmark
 ```
 
-Export produces a TorchScript model with optional quantization applied to ResNet Conv1d and Linear layers (Transformer remains float32).
+The bundle holds plain weights and the configs. A TorchScript copy is added if the installed PyTorch still has `torch.jit.script` (2.16 does not). Both are checked against the checkpoint before the export succeeds.
 
-**Important:** Export uses `torch.jit.script`, not `torch.jit.trace`.
+### Predict from the Command Line
+
+```bash
+python scripts/predict.py --artifact-dir exported_models/seismic_v1 record.mseed --plot record.png
+```
+
+Prints detection, picks, magnitude and risk as JSON. Records of any length are scanned for the most earthquake-like 30 s window. `warnings` lists anything that makes a result less reliable, such as gaps, missing components or resampling.
 
 ---
 
@@ -267,6 +300,7 @@ Export produces a TorchScript model with optional quantization applied to ResNet
 
 ```bash
 cd api
+python manage.py migrate
 python manage.py runserver 8080
 ```
 
@@ -274,8 +308,11 @@ python manage.py runserver 8080
 
 ```bash
 cd api
-docker-compose up
+export DJANGO_SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(50))')"
+docker compose up
 ```
+
+Put the exported model in `exported_models/seismic_v1/` at the repository root first. Production settings refuse to start without `DJANGO_SECRET_KEY`, which signs the login tokens.
 
 ### Endpoints
 
@@ -332,13 +369,9 @@ These constraints are enforced throughout the codebase and must not be violated:
 ## Testing
 
 ```bash
-pytest tests/ api/tests/ -v
+pytest tests/ -n auto          # ML pipeline, including train -> evaluate -> export -> predict
+cd api && pytest tests/        # REST API, including a real MiniSEED upload
 ```
-
-Tests cover:
-
-- ML pipeline unit tests (preprocessing, dataset, model forward pass, loss, metrics)
-- API endpoint tests (authentication, inference, job management)
 
 ---
 

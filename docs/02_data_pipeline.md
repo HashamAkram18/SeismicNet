@@ -12,16 +12,27 @@ This document governs everything between raw `.mseed` / STEAD HDF5 files and the
 **Download**: `https://github.com/smousavi05/STEAD`  
 **Format**: Two HDF5 files — waveforms (`chunk1.hdf5`, `chunk2.hdf5`) and a CSV metadata file  
 **Size**: ~202 GB total, ~1.2M waveform windows  
-**Composition**: ~50% earthquake windows, ~50% noise windows — this imbalance is real and must not be artificially balanced
+**Composition**: one of the six chunks is noise, the other five are earthquakes, so roughly 5 earthquake windows per noise window. Class weights are derived from the training split (`detection_pos_weight: "auto"`)
 
 The agent must **not** download or modify raw HDF5 files. They live in `data/raw/` and are read-only. All derived artifacts go to `data/processed/` or `data/splits/`.
 
 ### HDF5 Structure (per waveform entry)
-Each entry in STEAD provides:
-- `waveforms`: shape `[3, 6000]` at 100 Hz — E, N, Z channels, 60 seconds
-- Metadata (from CSV): `trace_start_time`, `p_arrival_sample`, `s_arrival_sample`, `source_magnitude`, `source_depth_km`, `receiver_code`, `trace_category` (`earthquake_local` or `noise`)
+- `data/<trace_name>` is itself the dataset, shape `(6000, 3)` at 100 Hz, columns E, N, Z. There is no nested `waveforms` dataset
+- Values are **raw counts**. The instrument response is not removed
+- Metadata (CSV, one row per trace): `trace_name`, `source_id`, `p_arrival_sample`, `s_arrival_sample`, `source_magnitude`, `source_depth_km` (may be the string `None`), `receiver_code`, `trace_category` (`earthquake_local` or `noise`). The first CSV column is `network_code`, not an ID
+- Noise rows have no picks, magnitude or depth
 
-Note: STEAD windows are 60s (6000 samples). The agent must extract a **30s sub-window** of 3000 samples centered such that the P-arrival lands at sample index 1000 of the extracted window.
+One earthquake (`source_id`) is recorded at many stations. Splits are made by `source_id`; split files list trace names.
+
+`scripts/make_synthetic_stead.py` writes a small dataset in this layout for development and CI.
+
+### Window placement
+STEAD windows are 60 s (6000 samples); the model sees 30 s (3000 samples). `SeismicDataset` places P at a random position from `training_config.json:p_position_range` and always keeps the window inside the record:
+
+- With P always at sample 1000, the P label is a constant. The picker learns to print that constant and cannot find P in a record where it is unknown, which is the case that matters
+- STEAD often has P before sample 1000, so forcing it there zero-pads earthquakes but not noise. Detection can then succeed by looking for padding
+
+Validation and test use one fixed, trace-specific position, so scores are repeatable. Setting `p_position_range` to `[1000, 1000]` restores the old behaviour.
 
 ---
 
@@ -116,9 +127,9 @@ SeismicDataset(
 4. Call `preprocessing.preprocess_waveform()` → get `waveform [3, 3000]` and `pgv` scalar
 5. If `augment=True`, call `augmentation.augment_waveform()` on the preprocessed waveform
 6. Derive Task D risk label from magnitude + depth using the label table in `01_project_overview.md`
-7. Compute normalized phase pick targets:
-   - `p_pick_normalized = (config["p_arrival_sample_index"]) / config["window_length_samples"]` — this is always 1000/3000 = 0.333 by construction (P is always at index 1000)
-   - `s_pick_normalized = (s_arrival_sample - (original_p - 1000)) / 3000` — S relative to the extracted window start; clamp to [0, 1]
+7. Compute normalized phase pick targets (a pick that is missing or outside the window is masked through `phase_pick_valid`, not clipped):
+   - `p_pick_normalized = (p_arrival_sample - window_start) / window_length_samples`
+   - `s_pick_normalized = (s_arrival_sample - window_start) / window_length_samples`
 8. Return a dict:
 
 ```python
@@ -127,6 +138,7 @@ SeismicDataset(
     "pgv": Tensor[1],  # float32 scalar
     "label_detection": Tensor[1],  # float32, 0.0 or 1.0
     "label_phase_pick": Tensor[2],  # float32, [p_norm, s_norm]
+    "phase_pick_valid": Tensor[2],  # bool, False where a pick is missing or outside the window
     "label_magnitude": Tensor[1],  # float32, Ml value (NaN for noise windows)
     "label_risk": Tensor[1],  # long, class index 0–3 (-1 for noise windows)
     "is_noise": Tensor[1],  # bool — used for loss masking
@@ -146,7 +158,7 @@ DataLoader(
     num_workers=8,
     pin_memory=True,
     prefetch_factor=2,
-    drop_last=True             # avoids batch norm issues with tiny final batches
+    drop_last=True             # training only: dropping val/test samples would skew the metrics
 )
 ```
 
@@ -158,8 +170,8 @@ Augmentation is applied **after preprocessing** and **only during training**. It
 
 ### Augmentations to implement
 
-**Time shift** (apply with probability 0.5)  
-Shift the waveform along the time axis by a random offset drawn from `Uniform(-50, +50)` samples. Correspondingly shift the phase pick labels by the same offset. Clamp pick labels to [0, 1] after shift. Zero-pad the vacated end.
+**Time shift**
+Done by the random window placement above, which needs no zero-padding.
 
 **Amplitude scaling** (apply with probability 0.5)  
 Multiply the entire waveform by a scalar drawn from `Uniform(0.5, 2.0)`. This does not affect normalized waveform quality but simulates distance variation. Do not update `pgv` — it is already extracted.
@@ -168,10 +180,11 @@ Multiply the entire waveform by a scalar drawn from `Uniform(0.5, 2.0)`. This do
 Add Gaussian noise with std drawn from `Uniform(0.005, 0.02)` of the waveform's per-channel std. Simulates instrument noise floor.
 
 **Channel dropout** (apply with probability 0.1)  
-Zero out one randomly selected channel (E, N, or Z). Simulates a dead sensor. Only apply to earthquake windows — never to noise windows (noise window augmentation is irrelevant and wastes compute).
+Zero out one random channel, or both horizontals a third of the time (vertical-only stations are common).
 
 ### What augmentation must not do
 
+- Must not treat earthquake and noise windows differently: any artefact only one class has gives the label away
 - Must not alter `label_detection` or `label_risk`
 - Must not augment val or test splits — `augment=False` on those DataLoader instances
 - Must not be applied inside `preprocessing.py`
@@ -180,18 +193,18 @@ Zero out one randomly selected channel (E, N, or Z). Simulates a dead sensor. On
 
 ## Handling User-Uploaded .mseed Files (Inference Path)
 
-When a user submits a `.mseed` file via the Django API, the preprocessing path differs from STEAD in one way: **instrument response removal must be applied** if the user provides a StationXML response file.
+`preprocessing.load_mseed()`:
 
-The agent must implement a separate `preprocess_mseed()` function in `preprocessing.py` that:
+1. Reads the file and picks the instrument with the most components
+2. Maps components to E, N, Z by channel code (`1`/`2` count as N/E, with a warning)
+3. Interpolates gaps and trims all components to their common time span
+4. Resamples to 100 Hz if needed
+5. Fills missing components with zeros. They are not copied from Z: STEAD does that only for some noise traces, so a copy looks like noise
+6. Removes the instrument response only if `preprocessing_config.json:waveform_units` is `velocity`. A model trained on STEAD counts must be given counts: velocity in m/s differs by many orders of magnitude and would ruin the magnitude estimate
 
-1. Reads the `.mseed` file using `obspy.read()`
-2. Merges all traces into a 3-component stream
-3. If a StationXML response file is provided, removes instrument response to velocity using `stream.remove_response(output='VEL')`
-4. Resamples to 100 Hz if the input sampling rate differs (using `stream.resample(100)`)
-5. Extracts the 3-component array `[3, N]`
-6. Calls `preprocess_waveform()` with the known or estimated P-arrival sample
+Everything it had to change is reported in the response's `warnings`.
 
-If no P-arrival is known (user hasn't picked it), the agent must default to centering the 30s window on the largest amplitude peak and logging a warning that phase picks may be less accurate.
+If no P-arrival is known, `SeismicInferenceEngine` scans the record with windows overlapping by two thirds, takes the one with the highest detection probability and re-analyses it with P at sample 1000.
 
 ---
 

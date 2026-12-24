@@ -28,7 +28,7 @@
 
 ## Next Action
 
-Steps 9-19 of the 19-step implementation order. GPU training is running — wait for results.
+Steps 9-19 of the 19-step implementation order. Any training started before the pipeline fixes must be restarted.
 CI/CD pipeline will run on first push to main. Dashboard at `/`, auth at `/api/v1/auth/`, Swagger at `/swagger/`.
 
 ## Open Issues
