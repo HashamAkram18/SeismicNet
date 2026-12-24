@@ -1,22 +1,21 @@
 """Unit tests for seismic.dataset.
 
 Tests verify risk label derivation, split integrity, and no station leakage.
-HDF5-dependent tests are skipped if data/raw/ is empty (expected on dev machine).
+Dataset tests run on a small synthetic file in the STEAD layout (see conftest.py).
 """
+
 from __future__ import annotations
 
 import tempfile
 from pathlib import Path
 
+import h5py
 import numpy as np
-import pandas as pd
 import pytest
+import torch
 
-from seismic.dataset import SeismicDataset, derive_risk_label, load_event_ids
-
-# Check if HDF5 data is available
-DATA_RAW = Path("data/raw")
-HDF5_AVAILABLE = DATA_RAW.exists() and any(DATA_RAW.glob("*.hdf5"))
+from seismic.augmentation import augment_waveform
+from seismic.dataset import SeismicDataset, derive_risk_label, get_dataloader, load_event_ids, load_metadata
 
 
 class TestDeriveRiskLabel:
@@ -68,20 +67,20 @@ class TestDeriveRiskLabel:
     def test_boundary_values(self) -> None:
         """Test exact boundary values for each magnitude range."""
         # Ml = 3.0 boundary
-        assert derive_risk_label(3.0, 5.0) == 1   # moderate (shallow)
-        assert derive_risk_label(3.0, 20.0) == 0   # low (deep)
+        assert derive_risk_label(3.0, 5.0) == 1  # moderate (shallow)
+        assert derive_risk_label(3.0, 20.0) == 0  # low (deep)
 
         # Ml = 4.5 boundary
-        assert derive_risk_label(4.5, 5.0) == 2    # high (shallow)
-        assert derive_risk_label(4.5, 20.0) == 1   # moderate (deep)
+        assert derive_risk_label(4.5, 5.0) == 2  # high (shallow)
+        assert derive_risk_label(4.5, 20.0) == 1  # moderate (deep)
 
         # Ml = 6.0 boundary
-        assert derive_risk_label(6.0, 5.0) == 3    # critical (shallow)
-        assert derive_risk_label(6.0, 20.0) == 2   # high (deep)
+        assert derive_risk_label(6.0, 5.0) == 3  # critical (shallow)
+        assert derive_risk_label(6.0, 20.0) == 2  # high (deep)
 
         # Depth = 20.0 boundary
-        assert derive_risk_label(4.0, 19.9) == 1   # moderate (just under 20)
-        assert derive_risk_label(4.0, 20.0) == 0   # low (exactly 20)
+        assert derive_risk_label(4.0, 19.9) == 1  # moderate (just under 20)
+        assert derive_risk_label(4.0, 20.0) == 0  # low (exactly 20)
 
 
 class TestLoadEventIds:
@@ -192,40 +191,112 @@ class TestSplitIntegrity:
         assert len(test_ids) == 150
 
 
-@pytest.mark.skipif(not HDF5_AVAILABLE, reason="STEAD HDF5 files not present in data/raw/")
-class TestSeismicDatasetHDF5:
-    """Integration tests that require actual STEAD HDF5 data."""
+def _dataset(data_dir: Path, config: dict, split: str = "train", **kwargs) -> SeismicDataset:
+    raw = data_dir / "raw"
+    paths = [str(raw / "synthetic.hdf5")]
+    return SeismicDataset(paths, str(raw / "metadata.csv"), str(data_dir / "splits" / f"{split}.txt"), config, **kwargs)
 
-    def _get_hdf5_paths(self) -> list[str]:
-        """Get paths to available HDF5 files."""
-        return [str(p) for p in DATA_RAW.glob("*.hdf5")]
 
-    def _get_metadata_csv(self) -> str:
-        """Get path to metadata CSV."""
-        return str(DATA_RAW / "metadata.csv")
+class TestSeismicDataset:
+    """Tests on files in the real STEAD layout: (samples, 3) datasets and named CSV columns."""
 
-    def _get_config(self) -> dict:
-        """Load preprocessing config."""
-        import json
-        return json.loads(Path("configs/preprocessing_config.json").read_text())
+    def test_sample_contents(self, data_dir: Path, preprocessing_config: dict) -> None:
+        dataset = _dataset(data_dir, preprocessing_config)
+        assert dataset.is_noise.any() and not dataset.is_noise.all()
+        for i in range(len(dataset)):
+            sample = dataset[i]
+            assert sample["waveform"].shape == (3, 3000)
+            assert torch.isfinite(sample["waveform"]).all()
+            noise = bool(sample["is_noise"])
+            assert sample["label_detection"].item() == float(not noise)
+            assert torch.isnan(sample["label_magnitude"]).item() == noise
+            assert (sample["label_risk"].item() == -1) or not noise
+            assert not (noise and sample["phase_pick_valid"].any())
 
-    def test_dataset_length(self) -> None:
-        """Dataset length should match number of event IDs."""
-        import json
-        hdf5_paths = self._get_hdf5_paths()
-        config = self._get_config()
+    def test_channel_order_and_orientation(self, data_dir: Path, preprocessing_config: dict) -> None:
+        dataset = _dataset(data_dir, preprocessing_config)
+        with h5py.File(data_dir / "raw" / "synthetic.hdf5") as f:
+            stored = f["data"][dataset.event_ids[0]][:]
+        assert stored.shape == (6000, 3)
+        np.testing.assert_array_equal(dataset._read_waveform(dataset.event_ids[0]), stored.T)
 
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
-            f.write("dummy_event\n")
-            f.flush()
-            # This test only works with real data; skip if dummy event not found
-            pytest.skip("Requires real STEAD data")
+    def test_p_position_varies_and_label_follows(self, data_dir: Path, preprocessing_config: dict) -> None:
+        dataset = _dataset(data_dir, preprocessing_config, augment=True, p_position_range=(200, 2000))
+        i = int(np.flatnonzero(~dataset.is_noise)[0])
+        picks = [dataset[i]["label_phase_pick"][0].item() * 3000 for _ in range(20)]
+        assert max(picks) - min(picks) > 200
 
-    def test_output_dict_keys(self) -> None:
-        """Output dict should contain all 8 required keys."""
-        # This test requires real HDF5 data
-        pytest.skip("Requires real STEAD data")
+    def test_p_label_points_at_the_onset(self, preprocessing_config: dict, tmp_path: Path) -> None:
+        wave = np.zeros((6000, 3), dtype=np.float32)
+        wave[2500:2520] = 1000.0
+        (tmp_path / "raw").mkdir()
+        (tmp_path / "splits").mkdir()
+        with h5py.File(tmp_path / "raw" / "synthetic.hdf5", "w") as f:
+            f["data/a"] = wave
+        (tmp_path / "raw" / "metadata.csv").write_text(
+            "network_code,p_arrival_sample,s_arrival_sample,source_magnitude,source_depth_km,trace_category,trace_name\n"
+            "XX,2500,5900,2.0,None,earthquake_local,a\n"
+        )
+        (tmp_path / "splits" / "train.txt").write_text("a\n")
+        dataset = _dataset(tmp_path, preprocessing_config, augment=False, p_position_range=(300, 1800))
+        sample = dataset[0]
+        onset = int(sample["waveform"][0].abs().argmax())
+        assert abs(sample["label_phase_pick"][0].item() * 3000 - onset) < 30
+        assert sample["phase_pick_valid"].tolist() == [True, False]  # S lies beyond the window
 
-    def test_waveform_shape(self) -> None:
-        """Waveform should be [3, 3000] float32."""
-        pytest.skip("Requires real STEAD data")
+    def test_evaluation_is_repeatable(self, data_dir: Path, preprocessing_config: dict) -> None:
+        dataset = _dataset(data_dir, preprocessing_config, "val", p_position_range=(200, 2000))
+        assert all(torch.equal(dataset[i]["waveform"], dataset[i]["waveform"]) for i in range(len(dataset)))
+
+    def test_training_order_is_reproducible(self, data_dir: Path, preprocessing_config: dict) -> None:
+        dataset = _dataset(data_dir, preprocessing_config, augment=True, p_position_range=(200, 2000))
+        torch.manual_seed(3)
+        first = dataset[0]["waveform"]
+        torch.manual_seed(3)
+        assert torch.equal(first, dataset[0]["waveform"])
+
+    def test_windows_are_not_padded(self, data_dir: Path, preprocessing_config: dict, caplog) -> None:
+        """Padding only earthquakes would reveal the class to the detection head."""
+        dataset = _dataset(data_dir, preprocessing_config, p_position_range=(200, 2000))
+        for i in range(len(dataset)):
+            dataset[i]
+        assert "Zero-padding" not in caplog.text
+
+    def test_missing_trace_is_reported(self, data_dir: Path, preprocessing_config: dict, tmp_path: Path) -> None:
+        (tmp_path / "s.txt").write_text("no_such_trace\n")
+        raw = data_dir / "raw"
+        with pytest.raises(ValueError, match="no_such_trace"):
+            SeismicDataset(
+                [str(raw / "synthetic.hdf5")], str(raw / "metadata.csv"), str(tmp_path / "s.txt"), preprocessing_config
+            )
+
+    def test_loader_keeps_every_evaluation_sample(self, data_dir: Path, preprocessing_config: dict) -> None:
+        raw = data_dir / "raw"
+        loader = get_dataloader(
+            [str(raw / "synthetic.hdf5")], str(raw / "metadata.csv"), str(data_dir / "splits" / "val.txt"),
+            preprocessing_config, batch_size=256, num_workers=0,
+        )  # fmt: skip
+        assert sum(len(b["event_id"]) for b in loader) == len(loader.dataset)
+
+
+def test_generated_splits_keep_earthquakes_together(data_dir: Path) -> None:
+    """All recordings of one earthquake must land in one split."""
+    source = load_metadata(data_dir / "raw" / "metadata.csv")["source_id"].dropna()
+    splits = [load_event_ids(data_dir / "splits" / f"{n}.txt") for n in ("train", "val", "test")]
+    assert len(set().union(*splits)) == sum(map(len, splits)) == len(load_metadata(data_dir / "raw" / "metadata.csv"))
+    events = [set(source[source.index.isin(s)]) for s in splits]
+    assert not (events[0] & events[1] or events[0] & events[2] or events[1] & events[2])
+
+
+def test_risk_label_unknown_depth() -> None:
+    nan = float("nan")
+    assert derive_risk_label(2.0, nan) == 0  # depth does not matter below Ml 3
+    assert derive_risk_label(5.0, nan) == -1
+    assert derive_risk_label(nan, 5.0) == -1
+
+
+def test_augmentation_shape_and_pgv() -> None:
+    rng = np.random.default_rng(0)
+    for _ in range(50):
+        out, pgv = augment_waveform(rng.normal(size=(3, 3000)).astype(np.float32), 5.0, rng)
+        assert out.shape == (3, 3000) and out.dtype == np.float32 and pgv == 5.0 and np.isfinite(out).all()

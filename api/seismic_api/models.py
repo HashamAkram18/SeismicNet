@@ -1,4 +1,5 @@
 """Django models for seismic analysis jobs."""
+
 import uuid
 
 from django.db import models

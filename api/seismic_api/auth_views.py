@@ -1,9 +1,9 @@
 """Authentication views — register, login, forgot/reset password, OTP."""
+
 from __future__ import annotations
 
 import logging
-import secrets
-from datetime import timedelta
+from urllib.parse import urlencode
 
 from django.conf import settings
 from django.contrib.auth.models import User
@@ -18,10 +18,18 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
 
+from seismic_api.otp import issue_otp, verify_otp
+from seismic_api.throttles import ClientThrottle, EmailThrottle
+
 logger = logging.getLogger(__name__)
 
-# In-memory OTP store (production: use Redis)
-_otp_store: dict[str, dict] = {}
+
+def _send_email(subject: str, message: str, recipient: str) -> None:
+    """Send an email. A failure is logged without the message, which holds a secret."""
+    try:
+        send_mail(subject=subject, message=message, from_email=None, recipient_list=[recipient])
+    except (OSError, ValueError) as exc:  # SMTP and network errors, or an address that cannot be a header
+        logger.error("Could not send the email %r: %s", subject, type(exc).__name__)
 
 
 class RegisterView(APIView):
@@ -86,6 +94,8 @@ class LoginView(APIView):
     """POST /api/v1/auth/login/ — Authenticate and get JWT tokens."""
 
     permission_classes = [AllowAny]
+    throttle_classes = [ClientThrottle]
+    throttle_scope = "login"
 
     def post(self, request: Request) -> Response:
         username = request.data.get("username", "")
@@ -135,6 +145,9 @@ class ForgotPasswordView(APIView):
     """POST /api/v1/auth/forgot-password/ — Send password reset email."""
 
     permission_classes = [AllowAny]
+    throttle_classes = [ClientThrottle, EmailThrottle]
+    throttle_scope = "forgot_password"
+    email_throttle_scope = "forgot_password_email"
 
     def post(self, request: Request) -> Response:
         email = request.data.get("email", "").strip()
@@ -151,17 +164,10 @@ class ForgotPasswordView(APIView):
             token = default_token_generator.make_token(user)
             uid = urlsafe_base64_encode(force_bytes(user.pk))
 
-            # In production, send email. For dev, log the link.
-            reset_link = f"http://localhost:8000/api/v1/auth/reset-password/?uid={uid}&token={token}"
-            logger.info("Password reset link for %s: %s", email, reset_link)
-
-            send_mail(
-                subject="SeismicNet — Password Reset",
-                message=f"Click to reset your password: {reset_link}",
-                from_email="noreply@seismicnet.com",
-                recipient_list=[email],
-                fail_silently=True,
-            )
+            # Never log the link: whoever reads it can take over the account
+            reset_link = f"{settings.PASSWORD_RESET_URL}?{urlencode({'uid': uid, 'token': token})}"
+            logger.info("Password reset requested for user %s", user.pk)
+            _send_email("SeismicNet — Password Reset", f"Click to reset your password: {reset_link}", email)
         except User.DoesNotExist:
             pass
 
@@ -175,6 +181,8 @@ class ResetPasswordView(APIView):
     """POST /api/v1/auth/reset-password/ — Reset password with token."""
 
     permission_classes = [AllowAny]
+    throttle_classes = [ClientThrottle]
+    throttle_scope = "reset_password"
 
     def post(self, request: Request) -> Response:
         uid = request.data.get("uid", "")
@@ -215,6 +223,9 @@ class RequestOTPView(APIView):
     """POST /api/v1/auth/request-otp/ — Request a one-time password."""
 
     permission_classes = [AllowAny]
+    throttle_classes = [ClientThrottle, EmailThrottle]
+    throttle_scope = "request_otp"
+    email_throttle_scope = "request_otp_email"
 
     def post(self, request: Request) -> Response:
         email = request.data.get("email", "").strip()
@@ -225,20 +236,13 @@ class RequestOTPView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        otp = f"{secrets.randbelow(10**6):06d}"
-        _otp_store[email] = {
-            "otp": otp,
-            "verified": False,
-        }
-
-        logger.info("OTP for %s: %s", email, otp)
-
-        send_mail(
-            subject="SeismicNet — Your OTP Code",
-            message=f"Your one-time password is: {otp}",
-            from_email="noreply@seismicnet.com",
-            recipient_list=[email],
-            fail_silently=True,
+        # Never log the code
+        otp = issue_otp(email)
+        minutes = settings.OTP_TTL_SECONDS // 60
+        _send_email(
+            "SeismicNet — Your OTP Code",
+            f"Your one-time password is: {otp}\nIt works once and expires in {minutes} minutes.",
+            email,
         )
 
         return Response(
@@ -251,6 +255,8 @@ class VerifyOTPView(APIView):
     """POST /api/v1/auth/verify-otp/ — Verify an OTP code."""
 
     permission_classes = [AllowAny]
+    throttle_classes = [ClientThrottle]
+    throttle_scope = "verify_otp"
 
     def post(self, request: Request) -> Response:
         email = request.data.get("email", "").strip()
@@ -262,14 +268,12 @@ class VerifyOTPView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        stored = _otp_store.get(email)
-        if not stored or stored["otp"] != otp:
+        if not verify_otp(email, str(otp).strip()):
             return Response(
                 {"error": "invalid_otp", "detail": "Invalid or expired OTP"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        stored["verified"] = True
         return Response(
             {"detail": "OTP verified successfully"},
             status=status.HTTP_200_OK,

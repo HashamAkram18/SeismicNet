@@ -3,20 +3,20 @@
 Tests verify training loop, checkpointing, export, and noise masking.
 All tests use CPU, tiny model (channels=8), batch_size=4, synthetic tensors.
 """
+
 from __future__ import annotations
 
-import json
 import tempfile
 from pathlib import Path
 
-import numpy as np
-import torch
 import pytest
+import torch
 
-from seismic.model.seismic_net import SeismicNet
-from seismic.loss import SeismicLoss
+from seismic.loss import SeismicLoss, resolve_class_weights
 from seismic.metrics import SeismicMetrics
-from seismic.utils import save_checkpoint, load_checkpoint, load_config
+from seismic.model.heads import PhasePickHead
+from seismic.model.seismic_net import SeismicNet
+from seismic.utils import best_checkpoint, load_checkpoint, load_config, save_checkpoint
 from training.train import seed_everything
 
 
@@ -231,8 +231,9 @@ class TestCheckpointRoundtrip:
                 out_after = model2(batch["waveform"], batch["pgv"])
 
             for key in out_before:
-                assert torch.allclose(out_before[key], out_after[key], atol=1e-6), \
+                assert torch.allclose(out_before[key], out_after[key], atol=1e-6), (
                     f"Mismatch in {key} after checkpoint roundtrip"
+                )
 
 
 class TestNoiseMask:
@@ -258,8 +259,7 @@ class TestNoiseMask:
 
         model.eval()
         with torch.no_grad():
-            out = model(batch_mixed["waveform"], batch_mixed["pgv"],
-                        active_tasks=phase_config["active_tasks"])
+            out = model(batch_mixed["waveform"], batch_mixed["pgv"], active_tasks=phase_config["active_tasks"])
 
         # Compute loss with noise mask
         losses_mixed = loss_fn(out, batch_mixed)
@@ -282,8 +282,123 @@ class TestExportSmoke:
         model = SeismicNet(model_config)
         model.eval()
 
-        # Script the model
-        scripted = torch.jit.script(model)
+        smoke_test(model)
 
-        # This should pass all assertions
-        smoke_test(scripted)
+    @pytest.mark.skipif(not hasattr(torch.jit, "script"), reason="this PyTorch has no TorchScript")
+    def test_torchscript_matches(self) -> None:
+        """The scripted model gives the same outputs as the original."""
+        from training.export import assert_same_outputs
+
+        model = SeismicNet({**_tiny_config(), "risk_use_pgv": True, "pick_decode_radius": 5}).eval()
+        assert_same_outputs(model, torch.jit.script(model))
+
+
+def _noise_labelled_batch() -> dict:
+    """A batch labelled the way the dataset labels it: NaN magnitude and risk -1 for noise."""
+    noise = torch.tensor([[False], [True], [False], [True]])
+    return {
+        "is_noise": noise,
+        "label_detection": (~noise).float(),
+        "label_phase_pick": torch.tensor([[0.3, 0.5], [0.0, 0.0], [0.4, 0.0], [0.0, 0.0]]),
+        "phase_pick_valid": torch.tensor([[True, True], [False, False], [True, False], [False, False]]),
+        "label_magnitude": torch.tensor([[2.0], [float("nan")], [3.0], [float("nan")]]),
+        "label_risk": torch.tensor([[0], [-1], [1], [-1]]),
+    }
+
+
+def _outputs() -> dict:
+    return {
+        "detection": torch.randn(4, 1, requires_grad=True),
+        "phase_pick": torch.rand(4, 2, requires_grad=True),
+        "magnitude": torch.randn(4, 1, requires_grad=True),
+        "risk": torch.randn(4, 4, requires_grad=True),
+    }
+
+
+class TestLossMasking:
+    """Invariant 4, with the labels noise windows really have."""
+
+    def test_noise_rows_get_no_gradient(self) -> None:
+        outputs = _outputs()
+        loss = SeismicLoss(_tiny_train_config(), _tiny_train_config()["phases"][1])(outputs, _noise_labelled_batch())
+        assert torch.isfinite(loss["total"])
+        loss["total"].backward()
+        for task in ("phase_pick", "magnitude", "risk"):
+            assert not outputs[task].grad[[1, 3]].any(), task
+            assert outputs[task].grad[[0, 2]].any(), task
+        assert outputs["phase_pick"].grad[2, 1] == 0  # S pick outside the window
+
+    def test_all_noise_batch_is_finite(self) -> None:
+        batch = {k: v[[1, 3]] for k, v in _noise_labelled_batch().items()}
+        outputs = {k: v[[1, 3]] for k, v in _outputs().items()}
+        loss = SeismicLoss(_tiny_train_config(), _tiny_train_config()["phases"][1])(outputs, batch)
+        assert torch.isfinite(loss["total"]) and loss["magnitude"] == 0
+
+    def test_single_sample_batch(self) -> None:
+        batch = {k: v[:1] for k, v in _noise_labelled_batch().items()}
+        outputs = {k: v[:1] for k, v in _outputs().items()}
+        loss = SeismicLoss(_tiny_train_config(), _tiny_train_config()["phases"][1])(outputs, batch)
+        assert torch.isfinite(loss["total"])
+
+    def test_magnitude_is_trained_on_the_log_scale(self) -> None:
+        outputs = _outputs()
+        outputs["magnitude"] = torch.log10(torch.tensor([[3.0], [1.0], [4.0], [1.0]]))  # Ml 2 and 3
+        loss = SeismicLoss(_tiny_train_config(), _tiny_train_config()["phases"][1])(outputs, _noise_labelled_batch())
+        assert loss["magnitude"].item() == pytest.approx(0.0, abs=1e-10)
+
+    def test_auto_weights(self) -> None:
+        config = {**_tiny_train_config(), "detection_pos_weight": "auto", "risk_class_weights": "auto"}
+        with pytest.raises(ValueError, match="auto"):
+            SeismicLoss(config, config["phases"][0])
+        resolved = resolve_class_weights(config, n_seismic=800, n_noise=200, risk_counts=[700, 90, 10, 0])
+        assert resolved["detection_pos_weight"] == pytest.approx(0.25)
+        weights = resolved["risk_class_weights"]
+        assert weights == sorted(weights) and weights[3] / weights[0] <= 10.01
+
+
+class TestMetrics:
+    """Metrics computed by hand."""
+
+    def test_perfect_predictions(self) -> None:
+        batch = _noise_labelled_batch()
+        outputs = {
+            "detection": torch.tensor([[5.0], [-5.0], [5.0], [-5.0]]),
+            "phase_pick": batch["label_phase_pick"] + torch.tensor([[0.0, 0.0], [0.9, 0.9], [0.0, 0.9], [0.9, 0.9]]),
+            "magnitude": torch.log10(torch.tensor([[3.0], [1.0], [4.0], [1.0]])),
+            "risk": torch.eye(4)[[0, 3, 1, 3]] * 9,
+        }
+        metrics = SeismicMetrics()
+        metrics.update(outputs, batch)
+        result = metrics.compute()
+        assert result["detection_f1"] == result["detection_roc_auc"] == result["risk_f1_macro"] == 1.0
+        assert result["p_pick_mae_samples"] == result["s_pick_mae_samples"] == 0.0
+        assert result["magnitude_rmse"] == pytest.approx(0.0, abs=1e-5)
+        assert result["multitask_score"] == pytest.approx(1.0, abs=1e-5)
+
+    def test_untrained_tasks_are_left_out(self) -> None:
+        metrics = SeismicMetrics()
+        metrics.update({"detection": torch.zeros(4, 1)}, _noise_labelled_batch())
+        result = metrics.compute()
+        assert result["detection_roc_auc"] == 0.5  # all scores tie
+        assert not any(k.startswith(("p_pick", "s_pick", "magnitude", "risk")) for k in result)
+
+
+def test_pick_decoding_ignores_a_second_peak() -> None:
+    """A plain soft argmax would put the pick between the two peaks."""
+    head = PhasePickHead(d_model=8, hidden_dim=4, decode_radius=5).eval()
+    scores = torch.zeros(1, 2, 375)
+    scores[..., 100], scores[..., 300] = 12.0, 11.5
+    assert head.decode(scores)[0, 0].item() * 375 == pytest.approx(100, abs=0.1)
+
+
+def test_last_checkpoint_is_atomic_and_topk_is_kept(tmp_path: Path) -> None:
+    model = torch.nn.Linear(1, 1)
+    versions = {"model": "1.0.0", "preprocessing": "1.0.0", "training": "1.0.0"}
+    for epoch, score in enumerate([0.1, 0.9, 0.5, 0.2]):
+        save_checkpoint(
+            model, torch.optim.AdamW(model.parameters()), None, None, epoch, {"m": score}, 1, "r", versions,
+            tmp_path, keep_top_k=2, metric_key="m",
+        )  # fmt: skip
+    assert sorted(p.name for p in tmp_path.glob("*.pt")) == ["epoch_001.pt", "epoch_002.pt"]
+    assert best_checkpoint(tmp_path).name == "epoch_001.pt"
+    assert not list(tmp_path.glob("*.tmp"))

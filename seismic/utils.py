@@ -1,23 +1,32 @@
 """Utility functions: checkpoint save/load, config loaders.
 
-Every torch.save() for a checkpoint must also write preprocessing_config.json
-into the same checkpoint directory (Invariant 2).
-
-load_checkpoint() must validate that preprocessing_config_version in the
-checkpoint matches the current preprocessing_config.json. Raise hard error
-on mismatch.
+Every checkpoint is saved together with the preprocessing_config.json it was trained
+with (Invariant 2). load_checkpoint() refuses to load it under a different version.
 
 Defined in docs/04_training_and_export.md § utils.
 """
+
 from __future__ import annotations
 
 import json
+import logging
+import math
+import os
 import shutil
 from pathlib import Path
 from typing import Any
 
 import torch
 import torch.nn as nn
+
+logger = logging.getLogger(__name__)
+
+
+def _atomic_save(obj: Any, path: Path) -> None:
+    """Write to a temporary file, then rename, so a crash cannot leave a truncated checkpoint."""
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
 
 
 def save_checkpoint(
@@ -26,19 +35,19 @@ def save_checkpoint(
     scheduler: Any,
     scaler: Any,
     epoch: int,
-    val_metrics: dict[str, float],
+    val_metrics: dict[str, Any],
     phase_id: int,
     mlflow_run_id: str,
     config_versions: dict[str, str],
     checkpoint_dir: Path,
     keep_top_k: int = 3,
     metric_key: str = "detection_f1",
+    preprocessing_config: dict[str, Any] | None = None,
+    model_config: dict[str, Any] | None = None,
+    extra: dict[str, Any] | None = None,
+    filename: str | None = None,
 ) -> Path:
-    """Save model checkpoint and preprocessing config.
-
-    Saves to checkpoints/run_{mlflow_run_id}/epoch_{epoch:03d}.pt.
-    Copies preprocessing_config.json into the same directory.
-    Keeps only the top-K checkpoints by metric_key.
+    """Save a model checkpoint and the preprocessing config it was trained with.
 
     Args:
         model: Model with state_dict.
@@ -50,15 +59,22 @@ def save_checkpoint(
         phase_id: Current training phase ID.
         mlflow_run_id: MLflow run ID.
         config_versions: Dict with model/preprocessing/training config versions.
-        checkpoint_dir: Directory to save checkpoint.
-        keep_top_k: Number of top checkpoints to keep.
-        metric_key: Metric key for ranking checkpoints.
+        checkpoint_dir: Directory to save the checkpoint in.
+        keep_top_k: Number of epoch checkpoints to keep.
+        metric_key: Metric used to rank checkpoints (higher is better).
+        preprocessing_config: Config used in this run. Defaults to configs/preprocessing_config.json.
+        model_config: Architecture of the model, stored so evaluate and export can rebuild it.
+        extra: Additional state, e.g. what the trainer needs to resume.
+        filename: Overrides epoch_NNN.pt, e.g. "last.pt". Such files are never pruned.
 
     Returns:
         Path to the saved checkpoint.
     """
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    if preprocessing_config is None:
+        preprocessing_config = load_config(Path(__file__).parent.parent / "configs" / "preprocessing_config.json")
 
+    ckpt_path = checkpoint_dir / (filename or f"epoch_{epoch:03d}.pt")
     ckpt = {
         "epoch": epoch,
         "model_state_dict": model.state_dict(),
@@ -66,72 +82,97 @@ def save_checkpoint(
         "scheduler_state_dict": scheduler.state_dict() if scheduler is not None else None,
         "scaler_state_dict": scaler.state_dict() if scaler is not None else None,
         "val_metrics": val_metrics,
+        "model_config": model_config,
         "model_config_version": config_versions["model"],
         "preprocessing_config_version": config_versions["preprocessing"],
         "training_config_version": config_versions["training"],
         "mlflow_run_id": mlflow_run_id,
         "phase_id": phase_id,
+        **(extra or {}),
     }
-
-    ckpt_path = checkpoint_dir / f"epoch_{epoch:03d}.pt"
-    torch.save(ckpt, ckpt_path)
-
-    # Copy preprocessing_config.json alongside checkpoint (Invariant 2)
-    src_config = Path("configs/preprocessing_config.json")
-    dst_config = checkpoint_dir / "preprocessing_config.json"
-    if src_config.exists():
-        shutil.copy2(src_config, dst_config)
-
-    # Keep only top-K checkpoints
-    _prune_checkpoints(checkpoint_dir, keep_top_k, metric_key)
-
+    (checkpoint_dir / "preprocessing_config.json").write_text(json.dumps(preprocessing_config, indent=2))
+    _atomic_save(ckpt, ckpt_path)
+    if filename is None:
+        _prune_checkpoints(checkpoint_dir, ckpt_path.name, val_metrics.get(metric_key), keep_top_k)
     return ckpt_path
 
 
-def _prune_checkpoints(checkpoint_dir: Path, keep_top_k: int, metric_key: str) -> None:
-    """Remove old checkpoints, keeping only top-K by metric_key."""
-    ckpts = sorted(checkpoint_dir.glob("epoch_*.pt"))
-    if len(ckpts) <= keep_top_k:
-        return
+def _prune_checkpoints(checkpoint_dir: Path, name: str, score: float | None, keep_top_k: int) -> None:
+    """Record this checkpoint's score and delete all but the top K.
 
-    # Load metrics for each checkpoint
-    scored = []
-    for p in ckpts:
-        try:
-            data = torch.load(p, map_location="cpu", weights_only=False)
-            score = data.get("val_metrics", {}).get(metric_key, 0.0)
-            scored.append((p, score))
-        except Exception:
-            scored.append((p, 0.0))
+    Scores live in a small JSON index, so ranking does not reload every checkpoint.
+    """
+    index_path = checkpoint_dir / "scores.json"
+    index = json.loads(index_path.read_text()) if index_path.exists() else {}
+    index[name] = score if score is not None and math.isfinite(score) else None
+    index = {n: s for n, s in index.items() if (checkpoint_dir / n).exists()}
+    ranked = sorted(index, key=lambda n: (index[n] is not None, index[n] or 0.0, n), reverse=True)
+    for stale in ranked[keep_top_k:]:
+        (checkpoint_dir / stale).unlink(missing_ok=True)
+        del index[stale]
+    index_path.write_text(json.dumps(index, indent=2))
 
-    # Sort descending by score, keep top-K
-    scored.sort(key=lambda x: x[1], reverse=True)
-    for p, _ in scored[keep_top_k:]:
-        p.unlink(missing_ok=True)
+
+def best_checkpoint(checkpoint_dir: Path) -> Path:
+    """Return the highest-scoring checkpoint recorded in a run directory."""
+    index = json.loads((checkpoint_dir / "scores.json").read_text())
+    return checkpoint_dir / max(index, key=lambda n: (index[n] is not None, index[n] or 0.0, n))
+
+
+def carry_over_best(resume: Path, ckpt: dict[str, Any], run_dir: Path, metric_key: str, keep_top_k: int = 3) -> float:
+    """Copy the best checkpoint of an interrupted run into the run that continues it.
+
+    The checkpoint being resumed (usually last.pt) is often not the best one. If the best one is
+    no longer next to it, the resumed checkpoint is copied and its own score becomes the bar.
+
+    Args:
+        resume: Path of the checkpoint being resumed.
+        ckpt: Its contents.
+        run_dir: Directory of the new run.
+        metric_key: Metric used to rank checkpoints.
+        keep_top_k: Number of epoch checkpoints to keep.
+
+    Returns:
+        Score of the copied checkpoint, which is the score new epochs have to beat.
+    """
+    source, score, epoch = resume, ckpt["val_metrics"].get(metric_key, -math.inf), ckpt["epoch"]
+    index_path = resume.parent / "scores.json"
+    if index_path.exists():
+        # Epochs after the resumed one may score higher, but they belong to a discarded branch.
+        for name, value in json.loads(index_path.read_text()).items():
+            if value == ckpt["best_metric"] and (resume.parent / name).exists():
+                source, score = resume.parent / name, value
+                epoch = torch.load(source, map_location="cpu", weights_only=True)["epoch"]
+                break
+    target = run_dir / f"epoch_{epoch:03d}.pt"
+    if source.resolve() != target.resolve():
+        shutil.copyfile(source, target)
+    _prune_checkpoints(run_dir, target.name, score, keep_top_k)
+    return score
 
 
 def load_checkpoint(
     checkpoint_path: Path,
-    model: nn.Module,
+    model: nn.Module | None,
     preprocessing_config: dict[str, Any],
 ) -> dict[str, Any]:
-    """Load checkpoint and validate preprocessing config version.
+    """Load a checkpoint and validate its preprocessing config version.
+
+    Only tensors and plain Python values are unpickled (weights_only), so a checkpoint from
+    an untrusted source cannot run code.
 
     Args:
         checkpoint_path: Path to the .pt checkpoint file.
-        model: Model to load weights into.
+        model: Unused, kept for compatibility. Load the weights from the returned dict.
         preprocessing_config: Current preprocessing config for version validation.
 
     Returns:
-        Dict with keys: model_state_dict, optimizer_state_dict, scheduler_state_dict,
-        scaler_state_dict, epoch, val_metrics, phase_id, mlflow_run_id.
+        The checkpoint dict.
 
     Raises:
-        ValueError: If preprocessing_config_version in checkpoint does not match config.
+        ValueError: If the checkpoint was trained with another preprocessing config version.
     """
-    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-
-    # Validate preprocessing config version (Invariant 2)
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     ckpt_version = ckpt.get("preprocessing_config_version")
     current_version = preprocessing_config.get("schema_version")
     if ckpt_version != current_version:
@@ -139,17 +180,7 @@ def load_checkpoint(
             f"Preprocessing config version mismatch: checkpoint has "
             f"'{ckpt_version}', current config has '{current_version}'"
         )
-
-    return {
-        "model_state_dict": ckpt["model_state_dict"],
-        "optimizer_state_dict": ckpt["optimizer_state_dict"],
-        "scheduler_state_dict": ckpt.get("scheduler_state_dict"),
-        "scaler_state_dict": ckpt.get("scaler_state_dict"),
-        "epoch": ckpt["epoch"],
-        "val_metrics": ckpt.get("val_metrics", {}),
-        "phase_id": ckpt.get("phase_id"),
-        "mlflow_run_id": ckpt.get("mlflow_run_id"),
-    }
+    return ckpt
 
 
 def load_config(config_path: Path) -> dict[str, Any]:
@@ -172,9 +203,7 @@ def load_config(config_path: Path) -> dict[str, Any]:
         config = json.load(f)
 
     if "schema_version" not in config:
-        raise ValueError(
-            f"Config file {config_path.name} is missing required 'schema_version' field"
-        )
+        raise ValueError(f"Config file {config_path.name} is missing required 'schema_version' field")
 
     return config
 
@@ -191,6 +220,4 @@ def validate_config_version(config: dict[str, Any], expected_version: str = "1.0
     """
     actual = config.get("schema_version")
     if actual != expected_version:
-        raise ValueError(
-            f"Config schema_version mismatch: expected '{expected_version}', got '{actual}'"
-        )
+        raise ValueError(f"Config schema_version mismatch: expected '{expected_version}', got '{actual}'")

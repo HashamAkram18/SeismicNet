@@ -1,4 +1,5 @@
 """URL configuration for api_config project."""
+
 from django.contrib import admin
 from django.urls import include, path
 from drf_yasg import openapi

@@ -31,7 +31,7 @@ These constraints are fixed. The agent must not make decisions that violate them
 | Primary dataset | STEAD (Stanford Earthquake Dataset) | 1.2M labeled samples, HDF5, open access |
 | Sampling rate | 100 Hz | STEAD standard — all preprocessing locked to this |
 | Window length | 3000 samples (30 seconds) | Fixed at training time, frozen in config |
-| P-arrival position | Sample index 1000 (10s into window) | Fixed convention — must not vary between train and inference |
+| P-arrival position | Sample 1000 at inference, random within `p_position_range` in training | A fixed position in training makes the P label a constant (docs/02 § Window placement) |
 | Preprocessing config | Must be versioned JSON artifact | Bundled with every model checkpoint |
 
 ---

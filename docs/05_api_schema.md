@@ -31,8 +31,8 @@ Submit a seismic waveform for analysis. Returns a `job_id` immediately
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `mseed_file` | file | yes | MiniSEED waveform file (`.mseed`) |
-| `stationxml_file` | file | no | StationXML metadata (`.xml`) — improves accuracy |
-| `p_arrival_sample` | int | no | P-arrival sample index — if known, improves sub-window extraction |
+| `stationxml_file` | file | no | StationXML metadata (`.xml`) — only used by models trained on velocity |
+| `p_arrival_sample` | int | no | Approximate P sample from the start of the record, counted at 100 Hz. Without it the whole record is scanned |
 
 **Response**: `202 Accepted`
 
@@ -70,7 +70,8 @@ Get job status and result (if complete).
   "model_version": "1.0.0",
   "preprocessing_config_version": "1.0.0",
   "results": { ... },
-  "warnings": []
+  "warnings": [],
+  "error_detail": null
 }
 ```
 
@@ -155,7 +156,9 @@ The `results` field in job responses follows this structure:
       "high": 0.14,
       "critical": 0.03
     }
-  }
+  },
+  "window": {"start_sample": 0, "length_samples": 3000, "windows_scanned": 1},
+  "waveform_preview": {"start_time_s": 0.0, "sample_interval_s": 0.03, "E": [], "N": [], "Z": []}
 }
 ```
 
@@ -167,8 +170,8 @@ The `results` field in job responses follows this structure:
 - `threshold_used`: Detection threshold from `model_config.json:detection_threshold`
 
 **phase_picks**:
-- `p_arrival_sample`: P-wave arrival sample index in the 3000-sample window
-- `s_arrival_sample`: S-wave arrival sample index in the 3000-sample window
+- `p_arrival_sample`: P-wave arrival, in samples at 100 Hz from the start of the **record**
+- `s_arrival_sample`: S-wave arrival, in samples at 100 Hz from the start of the **record**
 - `p_arrival_time_s`: P-arrival time in seconds (`sample / sampling_rate`)
 - `s_arrival_time_s`: S-arrival time in seconds (`sample / sampling_rate`)
 - `sp_interval_s`: S-P time interval in seconds (distance proxy)
@@ -181,6 +184,12 @@ The `results` field in job responses follows this structure:
 - `level`: Human-readable risk class name
 - `class_index`: Integer class index (0–3)
 - `probabilities`: Softmax probabilities for all 4 classes
+
+**window**: the 30 s section that was analysed, and how many sections were scanned to find it
+
+**waveform_preview**: that section, downsampled for plotting and scaled to a peak of 1
+
+When `is_seismic` is false the other results are still returned, with a warning that they are not meaningful.
 
 ---
 

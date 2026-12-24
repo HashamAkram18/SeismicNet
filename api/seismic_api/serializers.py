@@ -1,4 +1,5 @@
 """DRF serializers for seismic API requests and responses."""
+
 from __future__ import annotations
 
 from rest_framework import serializers
@@ -44,6 +45,12 @@ class RiskResultSerializer(serializers.Serializer):
     probabilities = RiskProbabilitiesSerializer()
 
 
+class WindowSerializer(serializers.Serializer):
+    start_sample = serializers.IntegerField()
+    length_samples = serializers.IntegerField()
+    windows_scanned = serializers.IntegerField()
+
+
 class ResultsPayloadSerializer(serializers.Serializer):
     """The results field inside a job response."""
 
@@ -51,6 +58,8 @@ class ResultsPayloadSerializer(serializers.Serializer):
     phase_picks = PhasePicksResultSerializer()
     magnitude = MagnitudeResultSerializer()
     risk = RiskResultSerializer()
+    window = WindowSerializer()
+    waveform_preview = serializers.DictField()
 
 
 class JobResponseSerializer(serializers.Serializer):
@@ -65,6 +74,7 @@ class JobResponseSerializer(serializers.Serializer):
     preprocessing_config_version = serializers.CharField()
     results = ResultsPayloadSerializer(allow_null=True)
     warnings = serializers.ListField(child=serializers.CharField())
+    error_detail = serializers.CharField(allow_null=True)
 
 
 class JobResultOnlySerializer(serializers.Serializer):

@@ -1,72 +1,81 @@
 """Training entry point for SeismicNet.
 
-Supports multi-phase training with MLflow tracking, mixed precision,
-and early stopping. Defined in docs/04_training_and_export.md.
+Multi-phase training with experiment tracking, mixed precision, early stopping and resume.
+Defined in docs/04_training_and_export.md.
 
 CLI:
-    python training/train.py \
-        --model-config configs/model_config.json \
-        --training-config configs/training_config.json \
-        --preprocessing-config configs/preprocessing_config.json \
-        --data-dir data/ \
-        --output-dir checkpoints/ \
-        --mlflow-uri http://localhost:5000 \
-        --experiment-name seismic_risk \
-        --run-name phase1_baseline \
-        --phase 1 \
-        [--resume checkpoints/run_abc/epoch_12.pt]
+    python training/train.py --data-dir data/ --phase all                 # phases 1, 2, 3 in a row
+    python training/train.py --data-dir data/ --phase 2 --resume <phase 1 checkpoint>
+    python training/train.py --data-dir data/ --phase 2 --resume <run dir>/last.pt
+
+--resume with a checkpoint of the SAME phase continues it, restoring the optimizer, schedule
+and early stopping. With a checkpoint of an EARLIER phase it loads only the weights and
+starts the new phase at epoch 0 with a fresh optimizer.
 """
+
 from __future__ import annotations
 
 import argparse
-import json
 import logging
+import math
 import random
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
-import mlflow
 import numpy as np
 import torch
 import torch.nn as nn
 from torch import Tensor
-from torch.cuda.amp import GradScaler, autocast
 from torch.optim.lr_scheduler import LambdaLR
 from torch.utils.data import DataLoader
 
-from seismic.dataset import SeismicDataset, get_dataloader
-from seismic.loss import SeismicLoss
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
+from seismic.dataset import get_dataloader
+from seismic.loss import TASKS, SeismicLoss, resolve_class_weights
 from seismic.metrics import SeismicMetrics
 from seismic.model.seismic_net import SeismicNet
-from seismic.utils import load_checkpoint, load_config, save_checkpoint, validate_config_version
+from seismic.utils import (
+    best_checkpoint,
+    carry_over_best,
+    load_checkpoint,
+    load_config,
+    save_checkpoint,
+    validate_config_version,
+)
+from training.tracking import Tracker
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("training.train")
+
+# Gates from docs/04 § Phase Transition Protocol: (metric, threshold, True if higher is better).
+PHASE_GATES = {1: ("detection_f1", 0.90, True), 2: ("magnitude_rmse", 0.5, False)}
+MAX_CONSECUTIVE_BAD_STEPS = 20
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse command-line arguments for training."""
     parser = argparse.ArgumentParser(description="Train SeismicNet multi-task model")
-    parser.add_argument("--model-config", type=Path, required=True)
-    parser.add_argument("--training-config", type=Path, required=True)
-    parser.add_argument("--preprocessing-config", type=Path, required=True)
+    parser.add_argument("--model-config", type=Path, default=REPO_ROOT / "configs/model_config.json")
+    parser.add_argument("--training-config", type=Path, default=REPO_ROOT / "configs/training_config.json")
+    parser.add_argument("--preprocessing-config", type=Path, default=REPO_ROOT / "configs/preprocessing_config.json")
     parser.add_argument("--data-dir", type=Path, required=True)
-    parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--mlflow-uri", type=str, default="http://localhost:5000")
-    parser.add_argument("--experiment-name", type=str, default="seismic_risk")
-    parser.add_argument("--run-name", type=str, default="baseline")
-    parser.add_argument("--phase", type=int, required=True, choices=[1, 2, 3])
+    parser.add_argument("--output-dir", type=Path, default=Path("checkpoints"))
+    parser.add_argument("--mlflow-uri", default="none", help='MLflow tracking URI, or "none" for local files only')
+    parser.add_argument("--experiment-name", default="seismic_risk")
+    parser.add_argument("--run-name", default="baseline")
+    parser.add_argument("--phase", required=True, choices=["1", "2", "3", "all"])
     parser.add_argument("--resume", type=Path, default=None)
-    return parser.parse_args()
+    parser.add_argument("--epochs", type=int, default=None, help="Override the phase's epoch count")
+    parser.add_argument("--batch-size", type=int, default=None, help="Override the configured batch size")
+    parser.add_argument("--num-workers", type=int, default=None, help="Override the configured worker count")
+    return parser.parse_args(argv)
 
 
 def seed_everything(seed: int) -> None:
-    """Set all random seeds for reproducibility.
-
-    Args:
-        seed: Random seed value from training_config.json.
-    """
+    """Set all random seeds for reproducibility."""
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -76,32 +85,43 @@ def seed_everything(seed: int) -> None:
 
 
 def get_cosine_schedule_with_warmup(
-    optimizer: torch.optim.Optimizer,
-    warmup_steps: int,
-    total_steps: int,
-    min_lr: float = 1e-6,
+    optimizer: torch.optim.Optimizer, warmup_steps: int, total_steps: int, min_lr: float = 1e-6
 ) -> LambdaLR:
-    """Create cosine schedule with linear warmup.
+    """Linear warmup then cosine decay to min_lr, stepped once per optimizer step.
 
-    Steps per gradient step, not per epoch.
-
-    Args:
-        optimizer: Optimizer instance.
-        warmup_steps: Number of warmup steps.
-        total_steps: Total training steps.
-        min_lr: Minimum learning rate at end of cosine decay.
-
-    Returns:
-        LambdaLR scheduler.
+    Warmup is capped at 10% of the run. Otherwise a small dataset could finish training
+    before the learning rate ever reaches its target.
     """
+    warmup_steps = min(warmup_steps, max(1, total_steps // 10))
+    floor = min_lr / optimizer.defaults["lr"]
 
-    def lr_lambda(current_step: int) -> float:
-        if current_step < warmup_steps:
-            return float(current_step) / float(max(1, warmup_steps))
-        progress = float(current_step - warmup_steps) / float(max(1, total_steps - warmup_steps))
-        return max(min_lr / optimizer.defaults["lr"], 0.5 * (1.0 + np.cos(np.pi * progress)))
+    def lr_lambda(step: int) -> float:
+        if step < warmup_steps:
+            return (step + 1) / warmup_steps
+        progress = min(1.0, (step - warmup_steps) / max(1, total_steps - warmup_steps))
+        return floor + (1.0 - floor) * 0.5 * (1.0 + math.cos(math.pi * progress))
 
     return LambdaLR(optimizer, lr_lambda)
+
+
+def make_optimizer(model: nn.Module, lr: float, weight_decay: float) -> torch.optim.AdamW:
+    """AdamW that applies weight decay to weight matrices only, not to biases, norms or embeddings."""
+    decay, no_decay = [], []
+    for name, p in model.named_parameters():
+        (no_decay if p.ndim < 2 or "embedding" in name else decay).append(p)
+    groups = [{"params": decay, "weight_decay": weight_decay}, {"params": no_decay, "weight_decay": 0.0}]
+    return torch.optim.AdamW(groups, lr=lr)
+
+
+def make_scaler(enabled: bool) -> Any:
+    """Create a GradScaler on both older and newer PyTorch versions."""
+    if hasattr(torch.amp, "GradScaler"):
+        return torch.amp.GradScaler("cuda", enabled=enabled)
+    return torch.cuda.amp.GradScaler(enabled=enabled)
+
+
+def _to_device(batch: dict[str, Any], device: torch.device) -> dict[str, Any]:
+    return {k: v.to(device, non_blocking=True) if isinstance(v, Tensor) else v for k, v in batch.items()}
 
 
 def train_one_epoch(
@@ -110,301 +130,277 @@ def train_one_epoch(
     loss_fn: SeismicLoss,
     optimizer: torch.optim.Optimizer,
     scheduler: Any,
-    scaler: GradScaler,
+    scaler: Any,
     device: torch.device,
     active_tasks: list[str],
     gradient_clip_norm: float,
-    epoch: int,
-    mlflow_run: Any,
+    tracker: Tracker | None,
     global_step: int,
+    amp: bool = False,
 ) -> tuple[dict[str, float], int]:
     """Run one training epoch.
 
     Returns:
-        Tuple of (mean_losses_dict, updated_global_step).
+        Tuple of (mean train metrics, updated global step).
+
+    Raises:
+        RuntimeError: If the loss stays non-finite for many consecutive steps.
     """
     model.train()
-    total_losses: dict[str, float] = {
-        "detection": 0.0, "phase_pick": 0.0, "magnitude": 0.0, "risk": 0.0, "total": 0.0
-    }
-    n_batches = 0
-    grad_norms: list[float] = []
+    totals = dict.fromkeys((*TASKS, "total"), 0.0)
+    n_batches = bad_streak = n_bad = 0
+    grad_norm_sum = 0.0
 
     for batch in train_loader:
-        optimizer.zero_grad()
+        batch = _to_device(batch, device)
+        optimizer.zero_grad(set_to_none=True)
+        with torch.autocast(device_type=device.type, enabled=amp):
+            outputs = model(batch["waveform"], batch["pgv"], active_tasks=active_tasks)
+        losses = loss_fn(outputs, batch)  # in float32: the loss is where float16 overflows first
+        global_step += 1
 
-        waveform = batch["waveform"].to(device)
-        pgv = batch["pgv"].to(device)
-        batch_on_device = {
-            k: v.to(device) if isinstance(v, Tensor) else v
-            for k, v in batch.items()
-        }
-
-        with autocast(device_type=device.type, enabled=device.type == "cuda"):
-            outputs = model(waveform, pgv, active_tasks=active_tasks)
-            losses = loss_fn(outputs, batch_on_device)
+        if not torch.isfinite(losses["total"]):
+            # One corrupt trace should not poison the weights of a multi-day run.
+            n_bad, bad_streak = n_bad + 1, bad_streak + 1
+            logger.warning(
+                "Non-finite loss at step %d, skipped. Traces: %s", global_step, batch.get("event_id", [])[:5]
+            )
+            if bad_streak >= MAX_CONSECUTIVE_BAD_STEPS:
+                raise RuntimeError(f"Loss was non-finite for {bad_streak} consecutive steps; training has diverged")
+            continue
+        bad_streak = 0
 
         scaler.scale(losses["total"]).backward()
         scaler.unscale_(optimizer)
-
-        # Compute grad norm before clipping
-        total_norm = 0.0
-        for p in model.parameters():
-            if p.grad is not None:
-                total_norm += p.grad.data.norm(2).item() ** 2
-        total_norm = total_norm ** 0.5
-        grad_norms.append(total_norm)
-
-        nn.utils.clip_grad_norm_(model.parameters(), gradient_clip_norm)
+        grad_norm = nn.utils.clip_grad_norm_(model.parameters(), gradient_clip_norm).item()
+        scale_before = scaler.get_scale()
         scaler.step(optimizer)
         scaler.update()
-        scheduler.step()
+        if scaler.get_scale() >= scale_before:  # the scaler skipped the step if it lowered its scale
+            scheduler.step()
 
-        # Accumulate losses
-        for key in total_losses:
-            total_losses[key] += losses[key].item()
+        if math.isfinite(grad_norm):
+            grad_norm_sum += grad_norm
+        for key in totals:
+            totals[key] += losses[key].item()
         n_batches += 1
-        global_step += 1
+        if tracker is not None and global_step % 100 == 0:
+            running = {f"train/loss_{k}": v / n_batches for k, v in totals.items()}
+            tracker.metrics({**running, "train/lr": optimizer.param_groups[0]["lr"]}, step=global_step)
 
-        # Log every 100 steps
-        if global_step % 100 == 0 and mlflow_run is not None:
-            mlflow.log_metrics({
-                f"train/loss_{k}": v / n_batches
-                for k, v in total_losses.items()
-            }, step=global_step)
-            mlflow.log_metric("train/grad_norm", np.mean(grad_norms[-100:]), step=global_step)
-            mlflow.log_metric("train/lr", optimizer.param_groups[0]["lr"], step=global_step)
-
-    # Average losses
-    for key in total_losses:
-        total_losses[key] /= max(n_batches, 1)
-
-    # Log epoch-level train metrics
-    if mlflow_run is not None:
-        mlflow.log_metrics({f"train/loss_{k}": v for k, v in total_losses.items()}, step=global_step)
-        mlflow.log_metric("train/grad_norm", float(np.mean(grad_norms)) if grad_norms else 0.0, step=global_step)
-
-    return total_losses, global_step
+    if n_batches == 0:
+        raise RuntimeError("No usable training batches: the training split is empty or every loss was non-finite")
+    means = {f"loss_{k}": v / n_batches for k, v in totals.items()}
+    means.update(grad_norm=grad_norm_sum / n_batches, skipped_steps=n_bad, lr=optimizer.param_groups[0]["lr"])
+    if device.type == "cuda":
+        means["gpu_memory_mb"] = torch.cuda.max_memory_allocated() / 2**20
+    return means, global_step
 
 
+@torch.no_grad()
 def validate_epoch(
     model: nn.Module,
     val_loader: DataLoader,
     loss_fn: SeismicLoss,
     device: torch.device,
     active_tasks: list[str],
+    amp: bool = False,
 ) -> tuple[dict[str, float], dict[str, Any]]:
-    """Run validation and compute metrics.
-
-    Returns:
-        Tuple of (loss_metrics, eval_metrics).
-    """
+    """Run validation. Returns (mean losses, metrics)."""
     model.eval()
     metrics = SeismicMetrics()
-    total_losses: dict[str, float] = {
-        "detection": 0.0, "phase_pick": 0.0, "magnitude": 0.0, "risk": 0.0, "total": 0.0
-    }
-    n_batches = 0
-
-    with torch.no_grad():
-        for batch in val_loader:
-            waveform = batch["waveform"].to(device)
-            pgv = batch["pgv"].to(device)
-            batch_on_device = {
-                k: v.to(device) if isinstance(v, Tensor) else v
-                for k, v in batch.items()
-            }
-
-            outputs = model(waveform, pgv, active_tasks=active_tasks)
-            losses = loss_fn(outputs, batch_on_device)
-
-            for key in total_losses:
-                total_losses[key] += losses[key].item()
-            n_batches += 1
-
-            metrics.update(outputs, batch_on_device)
-
-    for key in total_losses:
-        total_losses[key] /= max(n_batches, 1)
-
-    eval_metrics = metrics.compute()
-    return total_losses, eval_metrics
+    totals = dict.fromkeys((*TASKS, "total"), 0.0)
+    n_samples = 0
+    for batch in val_loader:
+        batch = _to_device(batch, device)
+        with torch.autocast(device_type=device.type, enabled=amp):
+            outputs = model(batch["waveform"], batch["pgv"], active_tasks=active_tasks)
+        losses = loss_fn(outputs, batch)
+        size = batch["waveform"].shape[0]
+        n_samples += size
+        for key in totals:
+            totals[key] += losses[key].item() * size
+        metrics.update(outputs, batch)
+    return {k: v / max(n_samples, 1) for k, v in totals.items()}, metrics.compute()
 
 
-def main() -> None:
-    """Main training entry point."""
-    args = parse_args()
-
-    # Validate paths exist
-    for path_attr in ["model_config", "training_config", "preprocessing_config"]:
-        p = getattr(args, path_attr)
-        if not p.exists():
-            print(f"Error: {path_attr} not found: {p}", file=sys.stderr)
-            sys.exit(1)
-
-    # 1. Seed everything
+def train_phase(args: argparse.Namespace, phase_id: int, resume: Path | None) -> Path:
+    """Train one phase and return the path of its best checkpoint."""
     training_config = load_config(args.training_config)
     seed_everything(training_config["seed"])
-
-    # 2. Load and validate all 3 configs
     model_config = load_config(args.model_config)
     preprocess_config = load_config(args.preprocessing_config)
-    validate_config_version(model_config)
-    validate_config_version(preprocess_config)
-    validate_config_version(training_config)
+    for config in (model_config, preprocess_config, training_config):
+        validate_config_version(config)
 
-    # Find phase config
-    phase_config = None
-    for pc in training_config["phases"]:
-        if pc["phase_id"] == args.phase:
-            phase_config = pc
-            break
-    if phase_config is None:
-        print(f"Error: phase {args.phase} not found in training config", file=sys.stderr)
-        sys.exit(1)
+    phase = next((p for p in training_config["phases"] if p["phase_id"] == phase_id), None)
+    if phase is None:
+        raise ValueError(f"Phase {phase_id} not found in {args.training_config}")
+    active_tasks = phase["active_tasks"]
+    epochs = args.epochs or phase["epochs"]
+    batch_size = args.batch_size or training_config["batch_size"]
+    num_workers = training_config["num_workers"] if args.num_workers is None else args.num_workers
 
-    logger.info(
-        "Training start: phase=%d, seed=%d, active_tasks=%s, epochs=%d",
-        args.phase, training_config["seed"], phase_config["active_tasks"], phase_config["epochs"],
-    )
+    # Everything that can fail on bad input runs before a tracking run is created.
+    ckpt = load_checkpoint(resume, None, preprocess_config) if resume else None
+    if ckpt and ckpt["phase_id"] > phase_id:
+        raise ValueError(f"Cannot start phase {phase_id} from a phase {ckpt['phase_id']} checkpoint")
+    same_phase = bool(ckpt) and ckpt["phase_id"] == phase_id
+    if ckpt and ckpt.get("model_config"):
+        model_config = ckpt["model_config"]
 
-    # 3. Start MLflow run
-    mlflow.set_tracking_uri(args.mlflow_uri)
-    mlflow.set_experiment(args.experiment_name)
-    run = mlflow.start_run(run_name=args.run_name)
-    mlflow_run_id = run.info.run_id
+    raw = args.data_dir / "raw"
+    loader_args: dict[str, Any] = {
+        "hdf5_paths": sorted(str(p) for p in [*raw.glob("*.hdf5"), *raw.glob("*.h5")]),
+        "metadata_csv": str(raw / "metadata.csv"),
+        "preprocessing_config": preprocess_config,
+        "batch_size": batch_size,
+        "num_workers": num_workers,
+        "pin_memory": training_config["pin_memory"],
+        "p_position_range": training_config.get("p_position_range"),
+    }
+    splits = args.data_dir / "splits"
+    train_loader = get_dataloader(split_file=str(splits / "train.txt"), augment=True, **loader_args)
+    val_loader = get_dataloader(split_file=str(splits / "val.txt"), augment=False, **loader_args)
 
-    # Log configs as artifacts
-    mlflow.log_artifact(str(args.model_config))
-    mlflow.log_artifact(str(args.training_config))
-    mlflow.log_artifact(str(args.preprocessing_config))
-    mlflow.log_params({
-        "phase_id": args.phase,
-        "active_tasks": ",".join(phase_config["active_tasks"]),
-        "seed": training_config["seed"],
-    })
-
-    # 4. Build DataLoaders
-    hdf5_paths = sorted(str(p) for p in (args.data_dir / "raw").glob("*.hdf5"))
-    metadata_csv = str(args.data_dir / "raw" / "metadata.csv")
-
-    train_loader = get_dataloader(
-        hdf5_paths=hdf5_paths,
-        metadata_csv=metadata_csv,
-        split_file=str(args.data_dir / "splits" / "train.txt"),
-        preprocessing_config=preprocess_config,
-        augment=True,
-        batch_size=training_config["batch_size"],
-        num_workers=training_config["num_workers"],
-        pin_memory=training_config["pin_memory"],
-    )
-    val_loader = get_dataloader(
-        hdf5_paths=hdf5_paths,
-        metadata_csv=metadata_csv,
-        split_file=str(args.data_dir / "splits" / "val.txt"),
-        preprocessing_config=preprocess_config,
-        augment=False,
-        batch_size=training_config["batch_size"],
-        num_workers=training_config["num_workers"],
-        pin_memory=training_config["pin_memory"],
-    )
-
-    # 5. Instantiate model
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    amp = bool(training_config["mixed_precision"]) and device.type == "cuda"
     model = SeismicNet(model_config).to(device)
-
-    # 6. Resume if specified
-    start_epoch = 0
-    if args.resume is not None:
-        ckpt = load_checkpoint(args.resume, model, preprocess_config)
+    if ckpt:
         model.load_state_dict(ckpt["model_state_dict"])
-        start_epoch = ckpt["epoch"] + 1
-        mlflow.log_param("resumed_from", str(args.resume))
-        mlflow.log_param("resumed_epoch", start_epoch)
-        logger.info("Resumed from %s at epoch %d", args.resume, start_epoch)
 
-    # 7. Instantiate optimizer and scheduler (fresh per phase)
-    opt_cfg = phase_config["optimizer"]
-    scheduler_cfg = phase_config["scheduler"]
-    optimizer = torch.optim.AdamW(
-        model.parameters(),
-        lr=opt_cfg["lr"],
-        weight_decay=opt_cfg["weight_decay"],
-    )
-
-    # Estimate total steps for scheduler
-    steps_per_epoch = len(train_loader)
-    total_steps = steps_per_epoch * phase_config["epochs"]
+    optimizer = make_optimizer(model, phase["optimizer"]["lr"], phase["optimizer"]["weight_decay"])
     scheduler = get_cosine_schedule_with_warmup(
-        optimizer,
-        warmup_steps=scheduler_cfg["warmup_steps"],
-        total_steps=total_steps,
-        min_lr=scheduler_cfg["min_lr"],
+        optimizer, phase["scheduler"]["warmup_steps"], len(train_loader) * epochs, phase["scheduler"]["min_lr"]
     )
+    scaler = make_scaler(amp)
+    loss_config = resolve_class_weights(training_config, *train_loader.dataset.class_counts())
+    loss_config["window_length_samples"] = preprocess_config["window_length_samples"]
+    loss_fn = SeismicLoss(loss_config, phase).to(device)
 
-    # 8. GradScaler + Loss
-    scaler = GradScaler(enabled=training_config["mixed_precision"])
-    loss_fn = SeismicLoss(training_config, phase_config)
+    metric_key = phase.get("early_stopping_metric", training_config["early_stopping_metric"])
+    start_epoch, global_step, best_metric, patience = 0, 0, -math.inf, 0
+    if same_phase:
+        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+        scaler.load_state_dict(ckpt["scaler_state_dict"])
+        start_epoch, global_step = ckpt["epoch"] + 1, ckpt["global_step"]
+        best_metric, patience = ckpt["best_metric"], ckpt["patience"]
+        if start_epoch >= epochs:
+            raise ValueError(
+                f"Checkpoint already finished epoch {ckpt['epoch']} of {epochs}; raise --epochs to continue"
+            )
 
-    # 9. Training loop
-    best_metric = 0.0
-    patience = training_config["early_stopping_patience"]
-    patience_counter = 0
-    global_step = start_epoch * steps_per_epoch
+    tracker = Tracker(
+        args.output_dir,
+        args.mlflow_uri,
+        args.experiment_name,
+        f"{args.run_name}_phase{phase_id}",
+        ckpt["mlflow_run_id"] if ckpt else None,
+    )
+    tracker.params(
+        {
+            "phase_id": phase_id,
+            "active_tasks": ",".join(active_tasks),
+            "seed": training_config["seed"],
+            "epochs": epochs,
+            "batch_size": batch_size,
+            "lr": phase["optimizer"]["lr"],
+            "resumed_from": str(resume),
+            "detection_pos_weight": loss_config["detection_pos_weight"],
+            "risk_class_weights": loss_config.get("risk_class_weights"),
+        }
+    )
+    for path in (args.model_config, args.training_config, args.preprocessing_config):
+        tracker.artifact(path)
+    logger.info(
+        "Phase %d on %s: tasks=%s, epochs %d-%d, %d train / %d val traces, run dir %s",
+        phase_id, device, active_tasks, start_epoch, epochs - 1,
+        len(train_loader.dataset), len(val_loader.dataset), tracker.run_dir,
+    )  # fmt: skip
 
-    logger.info("Phase %d training loop starting at epoch %d", args.phase, start_epoch)
+    def save(epoch: int, metrics: dict[str, Any], filename: str | None = None) -> Path:
+        return save_checkpoint(
+            model, optimizer, scheduler, scaler, epoch, metrics, phase_id, tracker.run_id,
+            {"model": model_config["schema_version"], "preprocessing": preprocess_config["schema_version"],
+             "training": training_config["schema_version"]},
+            tracker.run_dir,
+            keep_top_k=training_config["keep_top_k_checkpoints"],
+            metric_key=metric_key,
+            preprocessing_config=preprocess_config,
+            model_config=model_config,
+            extra={"active_tasks": active_tasks, "global_step": global_step,
+                   "best_metric": best_metric, "patience": patience},
+            filename=filename,
+        )  # fmt: skip
 
+    failed = True
     try:
-        for epoch in range(start_epoch, phase_config["epochs"]):
-            logger.info("Epoch %d/%d start", epoch, phase_config["epochs"] - 1)
-
-            train_losses, global_step = train_one_epoch(
-                model, train_loader, loss_fn, optimizer, scheduler, scaler,
-                device, phase_config["active_tasks"],
-                training_config["gradient_clip_norm"], epoch,
-                run, global_step,
+        if same_phase:
+            best_metric = carry_over_best(
+                resume, ckpt, tracker.run_dir, metric_key, training_config["keep_top_k_checkpoints"]
+            )
+        for epoch in range(start_epoch, epochs):
+            t0 = time.perf_counter()
+            train_metrics, global_step = train_one_epoch(
+                model, train_loader, loss_fn, optimizer, scheduler, scaler, device, active_tasks,
+                training_config["gradient_clip_norm"], tracker, global_step, amp,
+            )  # fmt: skip
+            val_losses, val_metrics = validate_epoch(model, val_loader, loss_fn, device, active_tasks, amp)
+            tracker.metrics(
+                {
+                    "epoch": epoch,
+                    **{f"train/{k}": v for k, v in train_metrics.items()},
+                    **{f"val/loss_{k}": v for k, v in val_losses.items()},
+                    **{f"val/{k}": v for k, v in val_metrics.items()},
+                },
+                step=global_step,
             )
 
-            val_losses, val_metrics = validate_epoch(
-                model, val_loader, loss_fn, device, phase_config["active_tasks"]
-            )
-
-            # Log val metrics
-            mlflow.log_metrics({f"val/loss_{k}": v for k, v in val_losses.items()}, step=global_step)
-            mlflow.log_metrics({f"val/{k}": v for k, v in val_metrics.items()}, step=global_step)
-
-            logger.info("Epoch %d complete: train_loss=%.6f, val_loss=%.6f", epoch, train_losses["total"], val_losses["total"])
-
-            # Save checkpoint if improved
-            current_metric = val_metrics.get("detection_f1", 0.0)
-            if current_metric > best_metric:
-                best_metric = current_metric
-                patience_counter = 0
-                ckpt_dir = args.output_dir / f"run_{mlflow_run_id}"
-                save_checkpoint(
-                    model, optimizer, scheduler, scaler, epoch, val_metrics,
-                    args.phase, mlflow_run_id,
-                    {"model": model_config["schema_version"],
-                     "preprocessing": preprocess_config["schema_version"],
-                     "training": training_config["schema_version"]},
-                    ckpt_dir,
-                    keep_top_k=training_config["keep_top_k_checkpoints"],
-                    metric_key=training_config["early_stopping_metric"],
-                )
-                logger.info("Checkpoint saved at epoch %d (metric=%.4f)", epoch, current_metric)
-            else:
-                patience_counter += 1
-
-            # Early stopping
-            if patience_counter >= patience:
-                logger.info("Early stopping at epoch %d", epoch)
-                mlflow.log_param("early_stop_epoch", epoch)
+            score = val_metrics[metric_key]
+            improved = score > best_metric
+            best_metric, patience = (score, 0) if improved else (best_metric, patience + 1)
+            if improved:
+                save(epoch, val_metrics)
+            save(epoch, val_metrics, "last.pt")
+            logger.info(
+                "Epoch %d/%d: train_loss=%.4f val_loss=%.4f %s=%.4f%s (%.0fs)",
+                epoch, epochs - 1, train_metrics["loss_total"], val_losses["total"], metric_key, score,
+                " *" if improved else "", time.perf_counter() - t0,
+            )  # fmt: skip
+            if patience >= training_config["early_stopping_patience"]:
+                logger.info("Early stopping: no improvement in %d epochs", patience)
                 break
-
-        logger.info("Phase %d training complete. Best metric: %.4f", args.phase, best_metric)
-
+        failed = False
     finally:
-        mlflow.end_run()
+        tracker.close(failed)
+
+    best = best_checkpoint(tracker.run_dir)
+    logger.info("Phase %d done. Best %s=%.4f: %s", phase_id, metric_key, best_metric, best)
+    _check_gate(phase_id, load_checkpoint(best, None, preprocess_config)["val_metrics"])
+    return best
+
+
+def _check_gate(phase_id: int, metrics: dict[str, Any]) -> None:
+    """Warn when a phase ended below the bar docs/04 sets for moving on."""
+    if phase_id not in PHASE_GATES:
+        return
+    name, threshold, higher = PHASE_GATES[phase_id]
+    value = metrics.get(name, float("nan"))
+    if not (value > threshold if higher else value < threshold):
+        logger.warning(
+            "Phase %d gate not met: %s=%.3f, needs %s %.2f", phase_id, name, value, ">" if higher else "<", threshold
+        )
+
+
+def main(argv: list[str] | None = None) -> Path:
+    """Main training entry point. Returns the best checkpoint of the last phase."""
+    logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s %(name)s: %(message)s")
+    args = parse_args(argv)
+    best = args.resume
+    for phase_id in [1, 2, 3] if args.phase == "all" else [int(args.phase)]:
+        best = train_phase(args, phase_id, best)
+    return best
 
 
 if __name__ == "__main__":
