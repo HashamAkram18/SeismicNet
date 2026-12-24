@@ -10,6 +10,7 @@ CLI:
         --output-dir exported_models/seismic_v1/ \
         --benchmark
 """
+
 from __future__ import annotations
 
 import argparse
@@ -24,10 +25,9 @@ from typing import Any
 
 import torch
 import torch.nn as nn
-from torch import Tensor
 
 from seismic.model.seismic_net import SeismicNet
-from seismic.utils import load_config, load_checkpoint, validate_config_version
+from seismic.utils import load_checkpoint, load_config, validate_config_version
 
 logger = logging.getLogger(__name__)
 
@@ -39,8 +39,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--preprocessing-config", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--model-config", type=Path, default=Path("configs/model_config.json"))
-    parser.add_argument("--val-predictions", type=Path, default=None,
-                        help="Path to val predictions CSV from evaluate.py (for threshold tuning)")
+    parser.add_argument(
+        "--val-predictions",
+        type=Path,
+        default=None,
+        help="Path to val predictions CSV from evaluate.py (for threshold tuning)",
+    )
     parser.add_argument("--benchmark", action="store_true", help="Run CPU benchmark")
     return parser.parse_args()
 
@@ -248,9 +252,11 @@ def main() -> None:
 
         # Model file size
         import tempfile
+
         with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as f:
             torch.jit.save(scripted_model, f.name)
             import os
+
             size_mb = os.path.getsize(f.name) / (1024 * 1024)
             os.unlink(f.name)
 
@@ -264,10 +270,12 @@ def main() -> None:
         if size_mb >= 50:
             warnings.warn(f"Model size {size_mb:.1f}MB >= 50MB target")
 
-        logger.info("Benchmark: mean=%.1fms, p95=%.1fms, size=%.1fMB",
-                     benchmark_results["mean_latency_ms"],
-                     benchmark_results["p95_latency_ms"],
-                     size_mb)
+        logger.info(
+            "Benchmark: mean=%.1fms, p95=%.1fms, size=%.1fMB",
+            benchmark_results["mean_latency_ms"],
+            benchmark_results["p95_latency_ms"],
+            size_mb,
+        )
 
     # Step 7: Write artifact bundle
     # model_scripted.pt
@@ -276,6 +284,7 @@ def main() -> None:
 
     # preprocessing_config.json
     import shutil
+
     shutil.copy2(args.preprocessing_config, args.output_dir / "preprocessing_config.json")
 
     # model_config.json (with tuned threshold)

@@ -171,10 +171,10 @@ The `active_tasks` argument controls which heads are executed. During Phase 1 tr
 Return dict keys (only keys for active tasks are populated):
 ```python
 {
-    "detection": Tensor[B, 1],        # logits
-    "phase_pick": Tensor[B, 2],       # normalized pick positions
-    "magnitude": Tensor[B, 1],        # log-scale magnitude
-    "risk": Tensor[B, 4],             # class logits
+    "detection": Tensor[B, 1],  # logits
+    "phase_pick": Tensor[B, 2],  # normalized pick positions
+    "magnitude": Tensor[B, 1],  # log-scale magnitude
+    "risk": Tensor[B, 4],  # class logits
 }
 ```
 
@@ -222,12 +222,7 @@ The agent must implement a `SeismicLoss` class that:
 4. Returns a dict of individual losses AND the weighted sum
 
 ```python
-total_loss = (
-    w_detection * loss_A +
-    w_phase_pick * loss_B +
-    w_magnitude * loss_C +
-    w_risk * loss_D
-)
+total_loss = w_detection * loss_A + w_phase_pick * loss_B + w_magnitude * loss_C + w_risk * loss_D
 ```
 
 Loss weights per training phase (from `training_config.json`):

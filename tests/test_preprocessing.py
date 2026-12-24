@@ -2,6 +2,7 @@
 
 Tests validate preprocessing order and output shape per docs/02_data_pipeline.md.
 """
+
 from __future__ import annotations
 
 import json
@@ -175,11 +176,14 @@ class TestExtractPGV:
 
     def test_pgv_is_peak_abs_value(self) -> None:
         """PGV should equal max absolute amplitude across all channels."""
-        waveform = np.array([
-            [0.0, 0.5, 0.0],
-            [0.0, 0.0, -1.0],
-            [0.3, 0.0, 0.0],
-        ], dtype=np.float32)
+        waveform = np.array(
+            [
+                [0.0, 0.5, 0.0],
+                [0.0, 0.0, -1.0],
+                [0.3, 0.0, 0.0],
+            ],
+            dtype=np.float32,
+        )
         pgv = extract_pgv(waveform)
         assert pgv == pytest.approx(1.0)
 

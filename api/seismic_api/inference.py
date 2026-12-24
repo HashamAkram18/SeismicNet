@@ -6,13 +6,14 @@ Loaded once at Django startup via AppConfig.ready().
 CRITICAL: All signal processing calls seismic.preprocessing.preprocess_waveform().
 This is Invariant 1 — never reimplement preprocessing here.
 """
+
 from __future__ import annotations
 
 import logging
 import threading
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 import numpy as np
 import torch
@@ -21,7 +22,7 @@ from numpy.typing import NDArray
 logger = logging.getLogger(__name__)
 
 # Module-level singleton
-_engine: Optional["SeismicInferenceEngine"] = None
+_engine: SeismicInferenceEngine | None = None
 _lock = threading.Lock()
 
 
@@ -73,9 +74,7 @@ class SeismicInferenceEngine:
             raise FileNotFoundError(f"Missing label_schema.json in {artifact_dir}")
         with open(label_schema_path) as f:
             self._label_schema = json.load(f)
-        self._risk_classes = self._label_schema.get(
-            "risk_classes", ["low", "moderate", "high", "critical"]
-        )
+        self._risk_classes = self._label_schema.get("risk_classes", ["low", "moderate", "high", "critical"])
 
         # Load TorchScript model
         model_path = artifact_path / "model_scripted.pt"
@@ -90,8 +89,7 @@ class SeismicInferenceEngine:
         self._warmup()
 
         logger.info(
-            "Inference engine loaded: model_version=%s, preprocessing_config_version=%s, "
-            "detection_threshold=%.3f",
+            "Inference engine loaded: model_version=%s, preprocessing_config_version=%s, detection_threshold=%.3f",
             self._model_version,
             self._preprocessing_config_version,
             self._detection_threshold,
@@ -125,7 +123,7 @@ class SeismicInferenceEngine:
         self,
         waveform_np: NDArray[np.floating],
         sampling_rate: int,
-        p_arrival_sample: Optional[int] = None,
+        p_arrival_sample: int | None = None,
     ) -> dict[str, Any]:
         """Run full inference pipeline on a preprocessed waveform.
 
@@ -172,7 +170,8 @@ class SeismicInferenceEngine:
         t0 = time.perf_counter()
         with torch.no_grad():
             outputs = self._model(
-                waveform_tensor, pgv_tensor,
+                waveform_tensor,
+                pgv_tensor,
                 active_tasks=["detection", "phase_pick", "magnitude", "risk"],
             )
         inference_ms = int((time.perf_counter() - t0) * 1000)
@@ -227,10 +226,7 @@ class SeismicInferenceEngine:
                 "risk": {
                     "level": risk_level,
                     "class_index": risk_class_idx,
-                    "probabilities": {
-                        cls: round(float(risk_probs[i]), 6)
-                        for i, cls in enumerate(self._risk_classes)
-                    },
+                    "probabilities": {cls: round(float(risk_probs[i]), 6) for i, cls in enumerate(self._risk_classes)},
                 },
             },
             "warnings": warnings,
@@ -241,8 +237,8 @@ class SeismicInferenceEngine:
     def load_from_mseed(
         self,
         file_bytes: bytes,
-        stationxml_bytes: Optional[bytes] = None,
-    ) -> tuple[NDArray[np.floating], int, Optional[int], list[str]]:
+        stationxml_bytes: bytes | None = None,
+    ) -> tuple[NDArray[np.floating], int, int | None, list[str]]:
         """Parse MiniSEED file and extract waveform.
 
         Args:
@@ -253,7 +249,7 @@ class SeismicInferenceEngine:
             Tuple of (waveform, sampling_rate, p_arrival_sample, warnings).
         """
         warnings: list[str] = []
-        p_arrival_sample: Optional[int] = None
+        p_arrival_sample: int | None = None
 
         try:
             import io

@@ -1,4 +1,5 @@
 """Celery application for SeismicNet API."""
+
 import os
 
 from celery import Celery

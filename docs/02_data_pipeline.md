@@ -123,14 +123,14 @@ SeismicDataset(
 
 ```python
 {
-    "waveform": Tensor[3, 3000],        # float32
-    "pgv": Tensor[1],                   # float32 scalar
-    "label_detection": Tensor[1],       # float32, 0.0 or 1.0
-    "label_phase_pick": Tensor[2],      # float32, [p_norm, s_norm]
-    "label_magnitude": Tensor[1],       # float32, Ml value (NaN for noise windows)
-    "label_risk": Tensor[1],            # long, class index 0–3 (-1 for noise windows)
-    "is_noise": Tensor[1],              # bool — used for loss masking
-    "event_id": str,                    # for debugging only, not used in loss
+    "waveform": Tensor[3, 3000],  # float32
+    "pgv": Tensor[1],  # float32 scalar
+    "label_detection": Tensor[1],  # float32, 0.0 or 1.0
+    "label_phase_pick": Tensor[2],  # float32, [p_norm, s_norm]
+    "label_magnitude": Tensor[1],  # float32, Ml value (NaN for noise windows)
+    "label_risk": Tensor[1],  # long, class index 0–3 (-1 for noise windows)
+    "is_noise": Tensor[1],  # bool — used for loss masking
+    "event_id": str,  # for debugging only, not used in loss
 }
 ```
 

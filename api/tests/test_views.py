@@ -3,20 +3,17 @@
 Inference engine tests mock the model to avoid needing a real checkpoint.
 View tests use Django's test client with Celery eager mode.
 """
+
 from __future__ import annotations
 
 import io
-import json
-import tempfile
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 from django.test import Client, TestCase, override_settings
 
-from seismic_api.models import SeismicJob
 from seismic_api.inference import reset_engine
-from tests.test_inference import _create_dummy_artifact
+from seismic_api.models import SeismicJob
 
 
 @override_settings(CELERY_TASK_ALWAYS_EAGER=True)
@@ -82,8 +79,10 @@ class TestAnalyzeEndpoint(TestCase):
         fake_mseed = io.BytesIO(b"\x00" * 100)
         fake_mseed.name = "test.mseed"
 
-        with patch("seismic_api.views.get_engine") as mock_get_engine, \
-             patch("seismic_api.views.run_seismic_analysis") as mock_task:
+        with (
+            patch("seismic_api.views.get_engine") as mock_get_engine,
+            patch("seismic_api.views.run_seismic_analysis") as mock_task,
+        ):
             mock_engine = MagicMock()
             mock_engine.model_version = "1.0.0"
             mock_engine.preprocessing_config_version = "1.0.0"

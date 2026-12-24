@@ -6,6 +6,7 @@ applying preprocessing, and providing samples for training and evaluation.
 Dataset split is by event ID, never by sample index. The same event must not
 appear in more than one split file.
 """
+
 from __future__ import annotations
 
 import logging
@@ -27,9 +28,9 @@ logger = logging.getLogger(__name__)
 # Risk label derivation table (docs/01_project_overview.md § label_schema)
 # Columns: depth < 20km, depth >= 20km
 RISK_TABLE = {
-    "low":      (0, 0),  # Ml < 3.0: always low
+    "low": (0, 0),  # Ml < 3.0: always low
     "moderate": (1, 0),  # 3.0 <= Ml < 4.5: moderate/shallow, low/deep
-    "high":     (2, 1),  # 4.5 <= Ml < 6.0: high/shallow, moderate/deep
+    "high": (2, 1),  # 4.5 <= Ml < 6.0: high/shallow, moderate/deep
     "critical": (3, 2),  # Ml >= 6.0: critical/shallow, high/deep
 }
 
@@ -115,9 +116,7 @@ class SeismicDataset(Dataset):
         # Validate all event IDs exist in metadata
         missing = set(self.event_ids) - set(self.metadata.index)
         if missing:
-            raise ValueError(
-                f"{len(missing)} event IDs in split file not found in metadata CSV"
-            )
+            raise ValueError(f"{len(missing)} event IDs in split file not found in metadata CSV")
 
         # Build a mapping from event ID to HDF5 file path
         # Each HDF5 file contains a 'data' group with datasets keyed by event ID
@@ -201,7 +200,9 @@ class SeismicDataset(Dataset):
 
         # Step 7: Compute normalized phase pick targets
         # P-pick is always at p_arrival_sample_index (1000) in the extracted window
-        p_pick_normalized = self.preprocessing_config["p_arrival_sample_index"] / self.preprocessing_config["window_length_samples"]
+        p_pick_normalized = (
+            self.preprocessing_config["p_arrival_sample_index"] / self.preprocessing_config["window_length_samples"]
+        )
 
         # S-pick: S relative to the extracted window start
         window_start = p_arrival_sample - self.preprocessing_config["p_arrival_sample_index"]

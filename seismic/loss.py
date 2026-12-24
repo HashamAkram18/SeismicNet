@@ -6,6 +6,7 @@ This is not optional — enforced by the is_noise batch key (Invariant 4).
 Loss weights come from training_config.json, never hardcoded.
 Defined in docs/03_model_architecture.md § loss.py.
 """
+
 from __future__ import annotations
 
 import logging
@@ -51,9 +52,7 @@ class SeismicLoss(nn.Module):
         self.bce_loss = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
 
         # Task B: Phase pick — HuberLoss
-        self.huber_loss = nn.HuberLoss(
-            delta=training_config["huber_delta"], reduction="none"
-        )
+        self.huber_loss = nn.HuberLoss(delta=training_config["huber_delta"], reduction="none")
 
         # Task C: Magnitude — MSELoss
         self.mse_loss = nn.MSELoss(reduction="none")
@@ -64,8 +63,12 @@ class SeismicLoss(nn.Module):
         logger.info(
             "SeismicLoss initialized: weights={detection=%.3f, phase_pick=%.3f, magnitude=%.3f, risk=%.3f}, "
             "pos_weight=%.3f, huber_delta=%.3f",
-            weights["detection"], weights["phase_pick"], weights["magnitude"], weights["risk"],
-            training_config["detection_pos_weight"], training_config["huber_delta"],
+            weights["detection"],
+            weights["phase_pick"],
+            weights["magnitude"],
+            weights["risk"],
+            training_config["detection_pos_weight"],
+            training_config["huber_delta"],
         )
 
     def forward(
@@ -141,8 +144,11 @@ class SeismicLoss(nn.Module):
 
         logger.debug(
             "Loss forward: detection=%.6f, phase_pick=%.6f, magnitude=%.6f, risk=%.6f, total=%.6f",
-            losses["detection"].item(), losses["phase_pick"].item(),
-            losses["magnitude"].item(), losses["risk"].item(), losses["total"].item(),
+            losses["detection"].item(),
+            losses["phase_pick"].item(),
+            losses["magnitude"].item(),
+            losses["risk"].item(),
+            losses["total"].item(),
         )
 
         return losses

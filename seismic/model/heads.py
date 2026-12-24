@@ -6,6 +6,7 @@ Defined in docs/03_model_architecture.md § heads.py.
 CRITICAL: PhasePickHead reads from sequence_features [B, 256, 375], NOT pooled_features.
 This is the most important architectural constraint in the entire system.
 """
+
 from __future__ import annotations
 
 import torch
@@ -87,15 +88,15 @@ class PhasePickHead(nn.Module):
         position_index = torch.linspace(0, 1, seq_len, device=x.device)  # [375]
 
         # P-pick: attention pointer
-        p_hidden = torch.relu(self.p_query(x))     # [B, 375, 64]
+        p_hidden = torch.relu(self.p_query(x))  # [B, 375, 64]
         p_scores = self.p_score(p_hidden).squeeze(-1)  # [B, 375]
-        p_weights = torch.softmax(p_scores, dim=-1)    # [B, 375]
+        p_weights = torch.softmax(p_scores, dim=-1)  # [B, 375]
         p_pick = torch.sum(p_weights * position_index, dim=-1, keepdim=True)  # [B, 1]
 
         # S-pick: separate attention pointer
-        s_hidden = torch.relu(self.s_query(x))     # [B, 375, 64]
+        s_hidden = torch.relu(self.s_query(x))  # [B, 375, 64]
         s_scores = self.s_score(s_hidden).squeeze(-1)  # [B, 375]
-        s_weights = torch.softmax(s_scores, dim=-1)    # [B, 375]
+        s_weights = torch.softmax(s_scores, dim=-1)  # [B, 375]
         s_pick = torch.sum(s_weights * position_index, dim=-1, keepdim=True)  # [B, 1]
 
         return torch.cat([p_pick, s_pick], dim=-1)  # [B, 2]

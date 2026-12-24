@@ -1,11 +1,10 @@
 """Authentication views — register, login, forgot/reset password, OTP."""
+
 from __future__ import annotations
 
 import logging
 import secrets
-from datetime import timedelta
 
-from django.conf import settings
 from django.contrib.auth.models import User
 from django.contrib.auth.tokens import default_token_generator
 from django.core.mail import send_mail

@@ -3,12 +3,13 @@
 Tests verify forward pass shapes for every head per docs/03_model_architecture.md.
 All tests run on CPU with randomly initialized model and batch_size=4.
 """
+
 from __future__ import annotations
 
 import json
 from pathlib import Path
+
 import torch
-import pytest
 
 from seismic.model.encoder import SeismicEncoder
 from seismic.model.heads import DetectionHead, MagnitudeHead, PhasePickHead, RiskHead
@@ -169,8 +170,10 @@ class TestSeismicNetForward:
         If PhasePickHead received pooled_features (shape [B,256]) instead of
         sequence_features (shape [B,256,375]), it would crash with a shape error.
         """
+
         class StubEncoder(torch.nn.Module):
             """Returns fixed tensors to verify routing."""
+
             def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
                 seq = torch.ones(x.shape[0], 256, 375, device=x.device)
                 pooled = torch.zeros(x.shape[0], 256, device=x.device)
@@ -207,11 +210,12 @@ class TestSeismicNetForward:
         out_b = model(waveform, pgv_b, active_tasks=["magnitude", "detection", "risk"])
 
         # Magnitude output should differ (it receives pgv)
-        assert not torch.allclose(out_a["magnitude"], out_b["magnitude"]), \
+        assert not torch.allclose(out_a["magnitude"], out_b["magnitude"]), (
             "MagnitudeHead output should change when pgv changes"
+        )
 
         # Detection and risk outputs should be identical (they don't receive pgv)
-        assert torch.allclose(out_a["detection"], out_b["detection"]), \
+        assert torch.allclose(out_a["detection"], out_b["detection"]), (
             "DetectionHead output should NOT change when pgv changes"
-        assert torch.allclose(out_a["risk"], out_b["risk"]), \
-            "RiskHead output should NOT change when pgv changes"
+        )
+        assert torch.allclose(out_a["risk"], out_b["risk"]), "RiskHead output should NOT change when pgv changes"

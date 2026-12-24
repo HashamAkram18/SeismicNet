@@ -3,6 +3,7 @@
 All tests mock the actual model to avoid needing a real checkpoint.
 Creates tiny dummy artifacts for engine loading tests.
 """
+
 from __future__ import annotations
 
 import json

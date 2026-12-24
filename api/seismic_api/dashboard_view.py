@@ -1,4 +1,5 @@
 """Dashboard view — serves the waveform visualization frontend."""
+
 from django.shortcuts import render
 
 

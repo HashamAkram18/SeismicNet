@@ -3,16 +3,16 @@
 Tests verify risk label derivation, split integrity, and no station leakage.
 HDF5-dependent tests are skipped if data/raw/ is empty (expected on dev machine).
 """
+
 from __future__ import annotations
 
 import tempfile
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 import pytest
 
-from seismic.dataset import SeismicDataset, derive_risk_label, load_event_ids
+from seismic.dataset import derive_risk_label, load_event_ids
 
 # Check if HDF5 data is available
 DATA_RAW = Path("data/raw")
@@ -68,20 +68,20 @@ class TestDeriveRiskLabel:
     def test_boundary_values(self) -> None:
         """Test exact boundary values for each magnitude range."""
         # Ml = 3.0 boundary
-        assert derive_risk_label(3.0, 5.0) == 1   # moderate (shallow)
-        assert derive_risk_label(3.0, 20.0) == 0   # low (deep)
+        assert derive_risk_label(3.0, 5.0) == 1  # moderate (shallow)
+        assert derive_risk_label(3.0, 20.0) == 0  # low (deep)
 
         # Ml = 4.5 boundary
-        assert derive_risk_label(4.5, 5.0) == 2    # high (shallow)
-        assert derive_risk_label(4.5, 20.0) == 1   # moderate (deep)
+        assert derive_risk_label(4.5, 5.0) == 2  # high (shallow)
+        assert derive_risk_label(4.5, 20.0) == 1  # moderate (deep)
 
         # Ml = 6.0 boundary
-        assert derive_risk_label(6.0, 5.0) == 3    # critical (shallow)
-        assert derive_risk_label(6.0, 20.0) == 2   # high (deep)
+        assert derive_risk_label(6.0, 5.0) == 3  # critical (shallow)
+        assert derive_risk_label(6.0, 20.0) == 2  # high (deep)
 
         # Depth = 20.0 boundary
-        assert derive_risk_label(4.0, 19.9) == 1   # moderate (just under 20)
-        assert derive_risk_label(4.0, 20.0) == 0   # low (exactly 20)
+        assert derive_risk_label(4.0, 19.9) == 1  # moderate (just under 20)
+        assert derive_risk_label(4.0, 20.0) == 0  # low (exactly 20)
 
 
 class TestLoadEventIds:
@@ -207,11 +207,11 @@ class TestSeismicDatasetHDF5:
     def _get_config(self) -> dict:
         """Load preprocessing config."""
         import json
+
         return json.loads(Path("configs/preprocessing_config.json").read_text())
 
     def test_dataset_length(self) -> None:
         """Dataset length should match number of event IDs."""
-        import json
         hdf5_paths = self._get_hdf5_paths()
         config = self._get_config()
 

@@ -1,8 +1,7 @@
 """Base Django settings shared across all environments."""
-from pathlib import Path
 
-import logging
 import os
+from pathlib import Path
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent.parent  # repo root

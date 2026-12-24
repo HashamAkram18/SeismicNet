@@ -1,7 +1,6 @@
 """File upload validation for seismic API."""
-from __future__ import annotations
 
-from typing import Optional
+from __future__ import annotations
 
 # Max file size: 50MB
 MAX_FILE_SIZE = 50 * 1024 * 1024
@@ -10,7 +9,7 @@ ALLOWED_MSEED_EXTENSIONS = {".mseed", ".msd"}
 ALLOWED_STATIONXML_EXTENSIONS = {".xml", ".stationxml"}
 
 
-def validate_mseed_file(file_name: str, file_size: int) -> Optional[str]:
+def validate_mseed_file(file_name: str, file_size: int) -> str | None:
     """Validate a MiniSEED upload file.
 
     Args:
@@ -33,7 +32,7 @@ def validate_mseed_file(file_name: str, file_size: int) -> Optional[str]:
     return None
 
 
-def validate_stationxml_file(file_name: str, file_size: int) -> Optional[str]:
+def validate_stationxml_file(file_name: str, file_size: int) -> str | None:
     """Validate a StationXML upload file.
 
     Args:
@@ -56,7 +55,7 @@ def validate_stationxml_file(file_name: str, file_size: int) -> Optional[str]:
     return None
 
 
-def validate_p_arrival(value: Optional[int], max_samples: int = 30000) -> Optional[str]:
+def validate_p_arrival(value: int | None, max_samples: int = 30000) -> str | None:
     """Validate p_arrival_sample parameter.
 
     Args:

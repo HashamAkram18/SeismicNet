@@ -11,6 +11,7 @@ CLI:
         --output-dir eval_results/ \
         --mlflow-uri http://localhost:5000
 """
+
 from __future__ import annotations
 
 import argparse
@@ -72,10 +73,7 @@ def evaluate(
         for batch in test_loader:
             waveform = batch["waveform"].to(device)
             pgv = batch["pgv"].to(device)
-            batch_device = {
-                k: v.to(device) if isinstance(v, Tensor) else v
-                for k, v in batch.items()
-            }
+            batch_device = {k: v.to(device) if isinstance(v, Tensor) else v for k, v in batch.items()}
 
             outputs = model(waveform, pgv, active_tasks=active_tasks)
             metrics.update(outputs, batch_device)
@@ -102,9 +100,11 @@ def evaluate(
 
                 if "magnitude" in outputs:
                     mag_log = outputs["magnitude"][i].item()
-                    pred["pred_magnitude"] = 10 ** mag_log - 1
+                    pred["pred_magnitude"] = 10**mag_log - 1
                     label_mag = batch["label_magnitude"][i].item()
-                    pred["label_magnitude"] = 10 ** label_mag - 1 if not torch.isnan(torch.tensor(label_mag)) else float("nan")
+                    pred["label_magnitude"] = (
+                        10**label_mag - 1 if not torch.isnan(torch.tensor(label_mag)) else float("nan")
+                    )
 
                 if "risk" in outputs:
                     risk_probs = torch.softmax(outputs["risk"][i], dim=-1)

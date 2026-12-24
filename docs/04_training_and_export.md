@@ -318,8 +318,8 @@ Specifically:
 ```python
 quantized_model = torch.quantization.quantize_dynamic(
     model,
-    qconfig_spec={nn.Linear, nn.Conv1d},   # only these layer types
-    dtype=torch.qint8
+    qconfig_spec={nn.Linear, nn.Conv1d},  # only these layer types
+    dtype=torch.qint8,
 )
 ```
 

@@ -9,6 +9,7 @@ on mismatch.
 
 Defined in docs/04_training_and_export.md § utils.
 """
+
 from __future__ import annotations
 
 import json
@@ -172,9 +173,7 @@ def load_config(config_path: Path) -> dict[str, Any]:
         config = json.load(f)
 
     if "schema_version" not in config:
-        raise ValueError(
-            f"Config file {config_path.name} is missing required 'schema_version' field"
-        )
+        raise ValueError(f"Config file {config_path.name} is missing required 'schema_version' field")
 
     return config
 
@@ -191,6 +190,4 @@ def validate_config_version(config: dict[str, Any], expected_version: str = "1.0
     """
     actual = config.get("schema_version")
     if actual != expected_version:
-        raise ValueError(
-            f"Config schema_version mismatch: expected '{expected_version}', got '{actual}'"
-        )
+        raise ValueError(f"Config schema_version mismatch: expected '{expected_version}', got '{actual}'")

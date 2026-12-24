@@ -12,6 +12,7 @@ Order (frozen — see docs/01_project_overview.md and docs/02_data_pipeline.md):
 6. Extract PGV scalar (max(abs(waveform)) across all channels, before normalization)
 7. Per-trace z-score normalization (each of 3 channels independently)
 """
+
 from __future__ import annotations
 
 import logging
@@ -19,7 +20,8 @@ from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
-from scipy.signal import butter, sosfiltfilt, detrend as sp_detrend
+from scipy.signal import butter, sosfiltfilt
+from scipy.signal import detrend as sp_detrend
 
 logger = logging.getLogger(__name__)
 
@@ -35,9 +37,7 @@ def validate_sampling_rate(sampling_rate: int, expected_hz: int = 100) -> None:
         ValueError: If sampling rate does not match expected_hz.
     """
     if sampling_rate != expected_hz:
-        raise ValueError(
-            f"Sampling rate mismatch: expected {expected_hz} Hz, got {sampling_rate} Hz"
-        )
+        raise ValueError(f"Sampling rate mismatch: expected {expected_hz} Hz, got {sampling_rate} Hz")
 
 
 def extract_subwindow(
@@ -73,8 +73,7 @@ def extract_subwindow(
 
     if pad_before > 0 or pad_after > 0:
         logger.warning(
-            "Zero-padding applied: pad_before=%d, pad_after=%d "
-            "(original samples=%d, p_arrival=%d, window_length=%d)",
+            "Zero-padding applied: pad_before=%d, pad_after=%d (original samples=%d, p_arrival=%d, window_length=%d)",
             pad_before,
             pad_after,
             n_samples,
@@ -202,9 +201,7 @@ def normalize(trace: NDArray[np.floating]) -> NDArray[np.floating]:
         mean = np.mean(trace[ch])
         std = np.std(trace[ch])
         if std < 1e-10:
-            logger.warning(
-                "Channel %d has near-zero std (%.2e), setting to zeros", ch, std
-            )
+            logger.warning("Channel %d has near-zero std (%.2e), setting to zeros", ch, std)
             output[ch] = 0.0
         else:
             output[ch] = (trace[ch] - mean) / std

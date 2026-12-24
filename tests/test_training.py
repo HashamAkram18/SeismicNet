@@ -3,20 +3,17 @@
 Tests verify training loop, checkpointing, export, and noise masking.
 All tests use CPU, tiny model (channels=8), batch_size=4, synthetic tensors.
 """
+
 from __future__ import annotations
 
-import json
 import tempfile
 from pathlib import Path
 
-import numpy as np
 import torch
-import pytest
 
-from seismic.model.seismic_net import SeismicNet
 from seismic.loss import SeismicLoss
-from seismic.metrics import SeismicMetrics
-from seismic.utils import save_checkpoint, load_checkpoint, load_config
+from seismic.model.seismic_net import SeismicNet
+from seismic.utils import load_checkpoint, load_config, save_checkpoint
 from training.train import seed_everything
 
 
@@ -231,8 +228,9 @@ class TestCheckpointRoundtrip:
                 out_after = model2(batch["waveform"], batch["pgv"])
 
             for key in out_before:
-                assert torch.allclose(out_before[key], out_after[key], atol=1e-6), \
+                assert torch.allclose(out_before[key], out_after[key], atol=1e-6), (
                     f"Mismatch in {key} after checkpoint roundtrip"
+                )
 
 
 class TestNoiseMask:
@@ -258,8 +256,7 @@ class TestNoiseMask:
 
         model.eval()
         with torch.no_grad():
-            out = model(batch_mixed["waveform"], batch_mixed["pgv"],
-                        active_tasks=phase_config["active_tasks"])
+            out = model(batch_mixed["waveform"], batch_mixed["pgv"], active_tasks=phase_config["active_tasks"])
 
         # Compute loss with noise mask
         losses_mixed = loss_fn(out, batch_mixed)

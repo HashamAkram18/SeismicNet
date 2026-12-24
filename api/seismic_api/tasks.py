@@ -1,4 +1,5 @@
 """Celery tasks for seismic analysis."""
+
 from __future__ import annotations
 
 import logging
@@ -32,6 +33,7 @@ def run_seismic_analysis(self: Any, job_id: str) -> None:
     try:
         # Import engine — loaded once at startup via AppConfig.ready()
         from django.conf import settings
+
         from seismic_api.inference import get_engine
 
         engine = get_engine(settings.ARTIFACT_DIR)
@@ -65,6 +67,7 @@ def run_seismic_analysis(self: Any, job_id: str) -> None:
 
         # Clean up temporary file
         import os
+
         if waveform_path and os.path.exists(waveform_path):
             os.remove(waveform_path)
 
@@ -79,9 +82,14 @@ def run_seismic_analysis(self: Any, job_id: str) -> None:
             "model_version": result["model_version"],
             "preprocessing_config_version": result["preprocessing_config_version"],
         }
-        job.save(update_fields=[
-            "status", "completed_at", "processing_time_ms", "result",
-        ])
+        job.save(
+            update_fields=[
+                "status",
+                "completed_at",
+                "processing_time_ms",
+                "result",
+            ]
+        )
 
         logger.info("Task complete: job_id=%s, processing_time=%dms", job_id, processing_time_ms)
 

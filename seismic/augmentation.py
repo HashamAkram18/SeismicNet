@@ -9,6 +9,7 @@ It must NOT alter the pgv scalar (PGV was extracted before normalization).
 
 Spec: docs/02_data_pipeline.md § seismic/augmentation.py
 """
+
 from __future__ import annotations
 
 import numpy as np

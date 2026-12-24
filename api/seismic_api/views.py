@@ -1,17 +1,15 @@
 """API views for seismic analysis endpoints."""
+
 from __future__ import annotations
 
 import json
 import logging
 import tempfile
 import uuid
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 from django.conf import settings
-from django.http import JsonResponse
 from rest_framework import status
 from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.request import Request
@@ -20,12 +18,6 @@ from rest_framework.views import APIView
 
 from seismic_api.inference import get_engine
 from seismic_api.models import SeismicJob
-from seismic_api.serializers import (
-    ErrorResponseSerializer,
-    HealthResponseSerializer,
-    JobResponseSerializer,
-    AnalyzeResponseSerializer,
-)
 from seismic_api.tasks import run_seismic_analysis
 from seismic_api.validators import (
     validate_mseed_file,
@@ -69,7 +61,11 @@ class AnalyzeView(APIView):
 
     def post(self, request: Request) -> Response:
         """Accept mseed upload and return job_id."""
-        logger.info("Analyze request received: filename=%s, size=%s", request.FILES.get("mseed_file", "N/A"), getattr(request.FILES.get("mseed_file"), "size", "N/A"))
+        logger.info(
+            "Analyze request received: filename=%s, size=%s",
+            request.FILES.get("mseed_file", "N/A"),
+            getattr(request.FILES.get("mseed_file"), "size", "N/A"),
+        )
 
         # Validate mseed file
         mseed_file = request.FILES.get("mseed_file")
@@ -112,7 +108,7 @@ class AnalyzeView(APIView):
             pa_error = validate_p_arrival(p_arrival_sample)
             if pa_error is not None:
                 return Response(
-                    {"error": pa_error, "detail": f"p_arrival_sample out of range", "job_id": None},
+                    {"error": pa_error, "detail": "p_arrival_sample out of range", "job_id": None},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 

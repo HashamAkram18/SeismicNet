@@ -14,12 +14,12 @@ Routing rules (non-negotiable):
 - Only compute heads listed in active_tasks — skip others entirely
 - Return dict with only active task keys populated
 """
+
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any
 
-import torch
 import torch.nn as nn
 from torch import Tensor
 
@@ -63,8 +63,8 @@ class SeismicNet(nn.Module):
         self,
         waveform: Tensor,
         pgv: Tensor,
-        active_tasks: Optional[List[str]] = None,
-    ) -> Dict[str, Tensor]:
+        active_tasks: list[str] | None = None,
+    ) -> dict[str, Tensor]:
         """Forward pass.
 
         Args:

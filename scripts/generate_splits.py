@@ -10,6 +10,7 @@ Rules:
 - The same event must not appear in more than one split
 - No station should contribute more than 5% of a single split (warn if violated)
 """
+
 from __future__ import annotations
 
 import argparse
@@ -41,8 +42,9 @@ def generate_splits(
         val_ratio: Fraction of events for validation.
         test_ratio: Fraction of events for testing.
     """
-    assert abs(train_ratio + val_ratio + test_ratio - 1.0) < 1e-6, \
+    assert abs(train_ratio + val_ratio + test_ratio - 1.0) < 1e-6, (
         f"Ratios must sum to 1.0, got {train_ratio + val_ratio + test_ratio}"
+    )
 
     # Load metadata
     logger.info("Loading metadata from %s", metadata_csv)
@@ -67,9 +69,12 @@ def generate_splits(
 
     logger.info(
         "Split sizes: train=%d (%.1f%%), val=%d (%.1f%%), test=%d (%.1f%%)",
-        len(train_events), 100 * len(train_events) / n_events,
-        len(val_events), 100 * len(val_events) / n_events,
-        len(test_events), 100 * len(test_events) / n_events,
+        len(train_events),
+        100 * len(train_events) / n_events,
+        len(val_events),
+        100 * len(val_events) / n_events,
+        len(test_events),
+        100 * len(test_events) / n_events,
     )
 
     # Check for overlap
@@ -90,12 +95,16 @@ def generate_splits(
         if max_station_pct > 5.0:
             logger.warning(
                 "Split '%s': station '%s' contributes %.1f%% (>5%% threshold)",
-                split_name, max_station, max_station_pct,
+                split_name,
+                max_station,
+                max_station_pct,
             )
         else:
             logger.info(
                 "Split '%s': max station contribution %.1f%% (station '%s')",
-                split_name, max_station_pct, max_station,
+                split_name,
+                max_station_pct,
+                max_station,
             )
 
     # Write split files
@@ -109,9 +118,7 @@ def generate_splits(
 
 def main() -> None:
     """CLI entry point."""
-    parser = argparse.ArgumentParser(
-        description="Generate train/val/test split files from STEAD metadata."
-    )
+    parser = argparse.ArgumentParser(description="Generate train/val/test split files from STEAD metadata.")
     parser.add_argument(
         "--metadata-csv",
         type=Path,

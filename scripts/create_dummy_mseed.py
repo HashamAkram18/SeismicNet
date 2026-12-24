@@ -5,10 +5,11 @@ Usage:
 
 Creates: data/dummy_waveform.mseed (3-component, 100 Hz, 3000 samples)
 """
+
 from pathlib import Path
 
 import numpy as np
-from obspy import Trace, Stream, UTCDateTime
+from obspy import Stream, Trace, UTCDateTime
 
 
 def create_dummy_mseed(output_path: str = "data/dummy_waveform.mseed") -> str:
@@ -74,6 +75,6 @@ def create_dummy_mseed(output_path: str = "data/dummy_waveform.mseed") -> str:
 if __name__ == "__main__":
     path = create_dummy_mseed()
     print(f"Created dummy MiniSEED: {path}")
-    print(f"  3 components: BHZ, BHN, BHE")
-    print(f"  3000 samples @ 100 Hz (30 seconds)")
-    print(f"  P-arrival at sample 1000")
+    print("  3 components: BHZ, BHN, BHE")
+    print("  3000 samples @ 100 Hz (30 seconds)")
+    print("  P-arrival at sample 1000")

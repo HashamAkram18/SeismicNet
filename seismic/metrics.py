@@ -6,6 +6,7 @@ The confusion matrix is a 4×4 list[list[int]] logged as JSON artifact.
 
 Defined in docs/03_model_architecture.md § metrics.py.
 """
+
 from __future__ import annotations
 
 from typing import Any
@@ -174,8 +175,8 @@ class SeismicMetrics:
             target = torch.cat(self._mag_labels)
 
             # Back-transform from log10(Ml+1) to Ml scale
-            pred_ml = 10 ** pred - 1
-            target_ml = 10 ** target - 1
+            pred_ml = 10**pred - 1
+            target_ml = 10**target - 1
 
             results["magnitude_rmse"] = torch.sqrt(torch.mean((pred_ml - target_ml) ** 2)).item()
             results["magnitude_mae"] = torch.mean(torch.abs(pred_ml - target_ml)).item()
