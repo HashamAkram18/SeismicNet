@@ -393,10 +393,21 @@
             riskHTML += `<div style="text-align:center;margin-top:12px;font-size:18px;font-weight:700;color:${risk.level === 'critical' ? '#fca5a5' : risk.level === 'high' ? '#fdba74' : risk.level === 'moderate' ? '#fde047' : '#86efac'}">${risk.level.toUpperCase()}</div>`;
             document.getElementById('risk-result').innerHTML = riskHTML;
 
+            // These values mean nothing when no earthquake was detected
+            ['phase-result', 'magnitude-result', 'risk-result'].forEach(id => {
+                document.getElementById(id).style.opacity = det.is_seismic ? '1' : '0.35';
+            });
+
             // Warnings
             if (data.warnings && data.warnings.length) {
                 document.getElementById('warnings-card').classList.remove('hidden');
-                document.getElementById('warnings-list').innerHTML = data.warnings.map(w => `<div style="color:#fde047;margin-top:4px">⚠ ${w}</div>`).join('');
+                // textContent, not innerHTML: warnings can quote names read from the uploaded file
+                document.getElementById('warnings-list').replaceChildren(...data.warnings.map(w => {
+                    const line = document.createElement('div');
+                    line.style.cssText = 'color:#fde047;margin-top:4px';
+                    line.textContent = `⚠ ${w}`;
+                    return line;
+                }));
             } else {
                 document.getElementById('warnings-card').classList.add('hidden');
             }

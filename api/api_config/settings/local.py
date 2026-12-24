@@ -1,5 +1,7 @@
 """Local development settings — SQLite, no Redis required."""
 
+import os
+
 from .base import *  # noqa: F403
 from .base import BASE_DIR
 
@@ -19,4 +21,4 @@ CELERY_TASK_ALWAYS_EAGER = True
 CELERY_TASK_EAGER_PROPAGATES = True
 
 # Use local filesystem for artifacts
-ARTIFACT_DIR = str(BASE_DIR.parent / "exported_models" / "seismic_v1")
+ARTIFACT_DIR = os.environ.get("SEISMIC_ARTIFACT_DIR", str(BASE_DIR.parent / "exported_models" / "seismic_v1"))
