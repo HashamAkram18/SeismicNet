@@ -397,13 +397,14 @@
             if (data.warnings && data.warnings.length) {
                 document.getElementById('warnings-card').classList.remove('hidden');
                 document.getElementById('warnings-list').innerHTML = data.warnings.map(w => `<div style="color:#fde047;margin-top:4px">⚠ ${w}</div>`).join('');
+            } else {
+                document.getElementById('warnings-card').classList.add('hidden');
             }
 
             // Raw JSON
             document.getElementById('raw-json').textContent = JSON.stringify(data, null, 2);
 
-            // Generate synthetic waveform for visualization
-            renderWaveformChart(pp);
+            renderWaveformChart(r.waveform_preview, det.is_seismic ? pp : null);
         }
 
         function renderDetectionGauge(confidence, threshold) {
@@ -431,31 +432,21 @@
             });
         }
 
-        function renderWaveformChart(picks) {
+        function renderWaveformChart(preview, picks) {
             const ctx = document.getElementById('waveform-chart').getContext('2d');
             if (waveformChart) waveformChart.destroy();
+            if (!preview) return;
 
-            // Generate synthetic 3-component waveform
-            const n = 3000;
-            const t = Array.from({length: n}, (_, i) => i / 100);
-            const pIdx = picks.p_arrival_sample;
-            const sIdx = picks.s_arrival_sample;
-
-            function genWaveform(offset, amp) {
-                return t.map((ti, i) => {
-                    let v = (Math.random() - 0.5) * 0.1;
-                    // P-wave arrival
-                    if (i >= pIdx) {
-                        const dt = (i - pIdx) / 100;
-                        v += amp * Math.sin(2 * Math.PI * 5 * dt + offset) * Math.exp(-dt * 2);
-                    }
-                    // S-wave arrival (stronger)
-                    if (i >= sIdx) {
-                        const dt = (i - sIdx) / 100;
-                        v += amp * 2 * Math.sin(2 * Math.PI * 3 * dt + offset) * Math.exp(-dt * 1.5);
-                    }
-                    return v;
-                });
+            // The analysed window of the uploaded record, downsampled by the server
+            const t = preview.Z.map((_, i) => preview.start_time_s + i * preview.sample_interval_s);
+            const lines = {};
+            const addPick = (key, label, color, time) => {
+                const index = Math.round((time - preview.start_time_s) / preview.sample_interval_s);
+                lines[key] = { type: 'line', xMin: index, xMax: index, borderColor: color, borderWidth: 2, borderDash: [5, 5], label: { display: true, content: label, color, position: 'start' } };
+            };
+            if (picks) {
+                addPick('pLine', 'P', '#38bdf8', picks.p_arrival_time_s);
+                addPick('sLine', 'S', '#ef4444', picks.s_arrival_time_s);
             }
 
             waveformChart = new Chart(ctx, {
@@ -463,9 +454,9 @@
                 data: {
                     labels: t.map(v => v.toFixed(1)),
                     datasets: [
-                        { label: 'Z (Vertical)', data: genWaveform(0, 0.8), borderColor: '#38bdf8', borderWidth: 1, pointRadius: 0, tension: 0.1 },
-                        { label: 'N (North)', data: genWaveform(2, 0.6), borderColor: '#22c55e', borderWidth: 1, pointRadius: 0, tension: 0.1 },
-                        { label: 'E (East)', data: genWaveform(4, 0.5), borderColor: '#f59e0b', borderWidth: 1, pointRadius: 0, tension: 0.1 }
+                        { label: 'Z (Vertical)', data: preview.Z, borderColor: '#38bdf8', borderWidth: 1, pointRadius: 0, tension: 0.1 },
+                        { label: 'N (North)', data: preview.N, borderColor: '#22c55e', borderWidth: 1, pointRadius: 0, tension: 0.1 },
+                        { label: 'E (East)', data: preview.E, borderColor: '#f59e0b', borderWidth: 1, pointRadius: 0, tension: 0.1 }
                     ]
                 },
                 options: {
@@ -474,16 +465,11 @@
                     interaction: { intersect: false, mode: 'index' },
                     scales: {
                         x: { title: { display: true, text: 'Time (s)', color: '#94a3b8' }, grid: { color: '#1e293b' }, ticks: { color: '#64748b', maxTicksLimit: 20 } },
-                        y: { title: { display: true, text: 'Amplitude', color: '#94a3b8' }, grid: { color: '#1e293b' }, ticks: { color: '#64748b' } }
+                        y: { title: { display: true, text: 'Amplitude (scaled)', color: '#94a3b8' }, grid: { color: '#1e293b' }, ticks: { color: '#64748b' } }
                     },
                     plugins: {
                         legend: { labels: { color: '#94a3b8' } },
-                        annotation: {
-                            annotations: {
-                                pLine: { type: 'line', xMin: (pIdx / 100).toFixed(1), xMax: (pIdx / 100).toFixed(1), borderColor: '#38bdf8', borderWidth: 2, borderDash: [5, 5], label: { display: true, content: 'P', color: '#38bdf8', position: 'start' } },
-                                sLine: { type: 'line', xMin: (sIdx / 100).toFixed(1), xMax: (sIdx / 100).toFixed(1), borderColor: '#ef4444', borderWidth: 2, borderDash: [5, 5], label: { display: true, content: 'S', color: '#ef4444', position: 'start' } }
-                            }
-                        }
+                        annotation: { annotations: lines }
                     }
                 }
             });

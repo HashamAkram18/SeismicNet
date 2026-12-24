@@ -1,6 +1,8 @@
 """Base Django settings shared across all environments."""
 
 import os
+import tempfile
+from datetime import timedelta
 from pathlib import Path
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -147,8 +149,6 @@ REST_FRAMEWORK = {
 }
 
 # JWT Settings
-from datetime import timedelta
-
 SIMPLE_JWT = {
     "ACCESS_TOKEN_LIFETIME": timedelta(hours=1),
     "REFRESH_TOKEN_LIFETIME": timedelta(days=7),
@@ -178,6 +178,9 @@ CELERY_RESULT_BACKEND = "redis://localhost:6379/0"
 
 # Artifact directory for model export files
 ARTIFACT_DIR = os.environ.get("SEISMIC_ARTIFACT_DIR", str(BASE_DIR / "exported_models" / "seismic_v1"))
+
+# Parsed waveforms wait here for a Celery worker. Web and worker must see the same directory.
+JOB_DATA_DIR = os.environ.get("SEISMIC_JOB_DATA_DIR", str(Path(tempfile.gettempdir()) / "seismic_jobs"))
 
 # Max upload size: 50MB
 DATA_UPLOAD_MAX_MEMORY_SIZE = 50 * 1024 * 1024

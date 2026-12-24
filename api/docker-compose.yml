@@ -1,5 +1,3 @@
-version: "3.8"
-
 services:
   db:
     image: postgres:16-alpine
@@ -21,16 +19,22 @@ services:
     build:
       context: ..
       dockerfile: api/Dockerfile
-    command: gunicorn api_config.wsgi:application --bind 0.0.0.0:8000 --workers 4
+    command: >
+      sh -c "python manage.py migrate --noinput &&
+             exec gunicorn api_config.wsgi:application --bind 0.0.0.0:8000 --workers 4"
     volumes:
-      - ./exported_models:/opt/seismic/exported_models:ro
+      - ../exported_models:/opt/seismic/exported_models:ro
+      - job_data:/var/lib/seismic_jobs
     environment:
       - DJANGO_SETTINGS_MODULE=api_config.settings.production
+      - DJANGO_SECRET_KEY=${DJANGO_SECRET_KEY:?set DJANGO_SECRET_KEY to a long random string}
+      - SEISMIC_JOB_DATA_DIR=/var/lib/seismic_jobs
       - DB_HOST=db
       - DB_NAME=seismic_api
       - DB_USER=postgres
       - DB_PASSWORD=postgres
       - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
       - SEISMIC_ARTIFACT_DIR=/opt/seismic/exported_models/seismic_v1
       - ALLOWED_HOSTS=*
     ports:
@@ -45,14 +49,18 @@ services:
       dockerfile: api/Dockerfile
     command: celery -A api_config worker -l info
     volumes:
-      - ./exported_models:/opt/seismic/exported_models:ro
+      - ../exported_models:/opt/seismic/exported_models:ro
+      - job_data:/var/lib/seismic_jobs
     environment:
       - DJANGO_SETTINGS_MODULE=api_config.settings.production
+      - DJANGO_SECRET_KEY=${DJANGO_SECRET_KEY:?set DJANGO_SECRET_KEY to a long random string}
+      - SEISMIC_JOB_DATA_DIR=/var/lib/seismic_jobs
       - DB_HOST=db
       - DB_NAME=seismic_api
       - DB_USER=postgres
       - DB_PASSWORD=postgres
       - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
       - SEISMIC_ARTIFACT_DIR=/opt/seismic/exported_models/seismic_v1
     depends_on:
       - db
@@ -60,3 +68,4 @@ services:
 
 volumes:
   postgres_data:
+  job_data:

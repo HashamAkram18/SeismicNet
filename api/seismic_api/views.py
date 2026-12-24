@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import tempfile
 import uuid
 from pathlib import Path
 
@@ -134,11 +133,17 @@ class AnalyzeView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # Use user-provided p_arrival_sample if given, else detected
+        # Without a P-arrival the engine scans the whole record for the best window
         final_p_arrival = p_arrival_sample if p_arrival_sample is not None else detected_p_arrival
-        if final_p_arrival is None:
-            final_p_arrival = engine._preprocessing_config.get("p_arrival_sample_index", 1000)
-            warnings.append("No P-arrival provided or detected; using default")
+        if final_p_arrival is not None and final_p_arrival >= waveform.shape[1]:
+            return Response(
+                {
+                    "error": "invalid_p_arrival",
+                    "detail": f"p_arrival_sample must be below the record length ({waveform.shape[1]} samples)",
+                    "job_id": None,
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         # Create job
         job = SeismicJob(
@@ -150,19 +155,17 @@ class AnalyzeView(APIView):
         job.save()
         logger.info("Job created: %s (file=%s)", job.job_id, mseed_file.name)
 
-        # Save waveform to temp file for Celery task
-        tmp_dir = Path(tempfile.gettempdir()) / "seismic_jobs"
-        tmp_dir.mkdir(exist_ok=True)
-        waveform_path = str(tmp_dir / f"{job.job_id}.npy")
+        # The worker may run in another container, so this directory must be shared with it
+        job_dir = Path(settings.JOB_DATA_DIR)
+        job_dir.mkdir(parents=True, exist_ok=True)
+        waveform_path = job_dir / f"{job.job_id}.npy"
         np.save(waveform_path, waveform)
-
-        # Store metadata for the task
-        input_metadata = {
-            "waveform_path": waveform_path,
+        job.result = {
+            "waveform_path": str(waveform_path),
             "sampling_rate": sampling_rate,
             "p_arrival_sample": final_p_arrival,
+            "warnings": warnings,
         }
-        job.result = json.dumps(input_metadata)
         job.save(update_fields=["result"])
 
         # Dispatch Celery task
@@ -215,6 +218,7 @@ class JobStatusView(APIView):
             "preprocessing_config_version": preprocessing_config_version,
             "results": result_data,
             "warnings": warnings,
+            "error_detail": job.error_detail,
         }
 
         return Response(data, status=status.HTTP_200_OK)

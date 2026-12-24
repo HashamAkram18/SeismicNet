@@ -36,7 +36,7 @@ class SeismicApiConfig(AppConfig):
             try:
                 from seismic_api.inference import get_engine
 
-                engine = get_engine(artifact_dir)
+                get_engine(artifact_dir)
                 logger.info("Inference engine loaded successfully from %s", artifact_dir)
             except Exception as e:
                 logger.error("Failed to load inference engine: %s", e)

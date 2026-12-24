@@ -6,6 +6,9 @@ from .base import *  # noqa: F403
 
 DEBUG = False
 
+# This key signs the JWTs, and the one in base.py is public. Refuse to start without a private one.
+SECRET_KEY = os.environ["DJANGO_SECRET_KEY"]
+
 ALLOWED_HOSTS = os.environ.get("ALLOWED_HOSTS", "").split(",")
 
 DATABASES = {

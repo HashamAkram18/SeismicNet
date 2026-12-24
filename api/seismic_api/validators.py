@@ -55,7 +55,7 @@ def validate_stationxml_file(file_name: str, file_size: int) -> str | None:
     return None
 
 
-def validate_p_arrival(value: int | None, max_samples: int = 30000) -> str | None:
+def validate_p_arrival(value: int | None, max_samples: int = 100_000_000) -> str | None:
     """Validate p_arrival_sample parameter.
 
     Args:
