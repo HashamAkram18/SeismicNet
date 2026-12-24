@@ -27,7 +27,6 @@ def create_dummy_mseed(output_path: str = "data/dummy_waveform.mseed") -> str:
     np.random.seed(42)
 
     p_sample = 1000
-    p_time = p_sample * dt
     p_amplitude = 5.0
 
     envelope = np.zeros(npts)
@@ -51,7 +50,7 @@ def create_dummy_mseed(output_path: str = "data/dummy_waveform.mseed") -> str:
         components[chan] = signal
 
     traces = []
-    for i, (chan, data) in enumerate(components.items()):
+    for chan, data in components.items():
         header = {
             "network": "SY",
             "station": "TST",
