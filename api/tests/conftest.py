@@ -12,6 +12,10 @@ sys.path.insert(0, os.path.abspath(repo_root))
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "api_config.settings.local")
 
 import django
+from django.conf import settings
+
+# Tests must not touch the developer's db.sqlite3
+settings.DATABASES["default"]["NAME"] = ":memory:"
 
 django.setup()
 

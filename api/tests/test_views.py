@@ -7,6 +7,8 @@ View tests use Django's test client with Celery eager mode.
 from __future__ import annotations
 
 import io
+import tempfile
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -14,6 +16,7 @@ from django.test import Client, TestCase, override_settings
 
 from seismic_api.inference import reset_engine
 from seismic_api.models import SeismicJob
+from tests.test_inference import _create_dummy_artifact
 
 
 @override_settings(CELERY_TASK_ALWAYS_EAGER=True)
@@ -253,3 +256,56 @@ class TestJobResultEndpoint(TestCase):
         assert "phase_picks" in data
         assert "magnitude" in data
         assert "risk" in data
+
+
+class TestUploadToResult(TestCase):
+    """Upload a real MiniSEED file and read the result back, with nothing mocked."""
+
+    def setUp(self) -> None:
+        reset_engine()
+
+    def tearDown(self) -> None:
+        reset_engine()
+
+    def _upload(self, content: bytes, **fields: str) -> dict:
+        file = io.BytesIO(content)
+        file.name = "record.mseed"
+        with tempfile.TemporaryDirectory() as tmp:
+            artifacts, jobs = Path(tmp) / "artifacts", Path(tmp) / "jobs"
+            artifacts.mkdir()
+            _create_dummy_artifact(artifacts)
+            with override_settings(ARTIFACT_DIR=str(artifacts), JOB_DATA_DIR=str(jobs)):
+                response = Client().post("/api/v1/seismic/analyze/", {"mseed_file": file, **fields})
+                if response.status_code != 202:
+                    return {"http": response.status_code, **response.json()}
+                job = Client().get(f"/api/v1/seismic/jobs/{response.json()['job_id']}/").json()
+                assert not list(jobs.iterdir()), "temporary waveform was not removed"
+        return job
+
+    @staticmethod
+    def _mseed(channels: tuple[str, ...] = ("BHE", "BHN", "BHZ"), n: int = 9000) -> bytes:
+        from obspy import Stream, Trace
+
+        rng = np.random.default_rng(0)
+        traces = [
+            Trace(rng.normal(size=n).astype(np.float32), {"channel": c, "sampling_rate": 100.0}) for c in channels
+        ]
+        buffer = io.BytesIO()
+        Stream(traces).write(buffer, format="MSEED")
+        return buffer.getvalue()
+
+    def test_full_flow(self) -> None:
+        job = self._upload(self._mseed())
+        assert job["status"] == "complete", job
+        assert job["results"]["window"]["windows_scanned"] > 1
+        assert len(job["results"]["waveform_preview"]["Z"]) == 1000
+
+    def test_parse_warnings_reach_the_client(self) -> None:
+        job = self._upload(self._mseed(("BHZ",)))
+        assert any("Missing component" in w for w in job["warnings"])
+
+    def test_p_arrival_beyond_record_is_rejected(self) -> None:
+        assert self._upload(self._mseed(), p_arrival_sample="9001")["http"] == 400
+
+    def test_corrupt_file_is_rejected(self) -> None:
+        assert self._upload(b"\x00" * 512)["http"] == 400

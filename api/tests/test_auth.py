@@ -164,7 +164,7 @@ class TestProfileEndpoint(TestCase):
 
     def test_profile_returns_user_data(self) -> None:
         """Profile returns authenticated user data via JWT."""
-        user = User.objects.create_user("testuser", "t@example.com", "pass1234")
+        User.objects.create_user("testuser", "t@example.com", "pass1234")
         client = Client()
         # Login to get a valid JWT token
         login_response = client.post(

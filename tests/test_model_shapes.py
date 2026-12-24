@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 import torch
 
 from seismic.model.encoder import SeismicEncoder
@@ -193,29 +194,14 @@ class TestSeismicNetForward:
         assert out["phase_pick"].shape == (1, 2)
         assert not torch.isnan(out["phase_pick"]).any()
 
-    def test_pgv_routing(self) -> None:
-        """MagnitudeHead receives pgv, other heads do not.
-
-        Tests that MagnitudeHead is the only head whose forward receives
-        the pgv tensor by verifying output changes when pgv changes.
-        """
-        model = self._make_model()
-        model.eval()
-
+    @pytest.mark.parametrize("risk_use_pgv", [True, False])
+    def test_pgv_routing(self, risk_use_pgv: bool) -> None:
+        """pgv reaches the magnitude head, the risk head only when configured, and never detection."""
+        model = SeismicNet({**load_model_config(), "risk_use_pgv": risk_use_pgv}).eval()
         waveform = torch.randn(1, 3, 3000)
-        pgv_a = torch.tensor([[1.0]])
-        pgv_b = torch.tensor([[100.0]])
-
-        out_a = model(waveform, pgv_a, active_tasks=["magnitude", "detection", "risk"])
-        out_b = model(waveform, pgv_b, active_tasks=["magnitude", "detection", "risk"])
-
-        # Magnitude output should differ (it receives pgv)
-        assert not torch.allclose(out_a["magnitude"], out_b["magnitude"]), (
-            "MagnitudeHead output should change when pgv changes"
-        )
-
-        # Detection and risk outputs should be identical (they don't receive pgv)
-        assert torch.allclose(out_a["detection"], out_b["detection"]), (
-            "DetectionHead output should NOT change when pgv changes"
-        )
-        assert torch.allclose(out_a["risk"], out_b["risk"]), "RiskHead output should NOT change when pgv changes"
+        tasks = ["magnitude", "detection", "risk"]
+        out_a = model(waveform, torch.tensor([[1.0]]), active_tasks=tasks)
+        out_b = model(waveform, torch.tensor([[100.0]]), active_tasks=tasks)
+        assert not torch.allclose(out_a["magnitude"], out_b["magnitude"])
+        assert torch.allclose(out_a["detection"], out_b["detection"])
+        assert torch.allclose(out_a["risk"], out_b["risk"]) != risk_use_pgv
