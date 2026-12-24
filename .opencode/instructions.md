@@ -16,6 +16,7 @@
 8. ruff.toml — 120 char, py310, ML-friendly ignores
 9. Dummy MiniSEED generator — scripts/create_dummy_mseed.py
 10. Fixed TorchScript compatibility — removed logger calls from SeismicNet.forward()
+11. Auth hardening — codes in the shared cache (expiry, attempt limit, single use), no secrets in logs, configurable reset link and mail server, rate limits
 
 ## Git Remote
 
@@ -43,5 +44,5 @@ CI/CD pipeline will run on first push to main. Dashboard at `/`, auth at `/api/v
 - `tests/test_training.py`: 6/6 passing
 - `api/tests/test_inference.py`: 9/9 passing
 - `api/tests/test_views.py`: 11/11 passing
-- `api/tests/test_auth.py`: 13/13 passing
+- `api/tests/test_auth.py`: 28/28 passing
 - Total: 94/94 passing, 3 skipped

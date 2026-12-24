@@ -64,6 +64,7 @@ coverage.xml
 *.tmp
 scratch/
 api/db.sqlite3
+api/sent_emails/
 data/synthetic/
 eval_results/
 

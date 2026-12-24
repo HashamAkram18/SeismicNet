@@ -146,7 +146,38 @@ REST_FRAMEWORK = {
     "DEFAULT_PERMISSION_CLASSES": [
         "rest_framework.permissions.AllowAny",
     ],
+    # Used by the auth views only (seismic_api/throttles.py). "*_email" counts per address mailed,
+    # the others per client address.
+    "DEFAULT_THROTTLE_RATES": {
+        "login": "10/min",
+        "forgot_password": "5/min",
+        "forgot_password_email": "5/hour",
+        "reset_password": "10/min",
+        "request_otp": "5/min",
+        "request_otp_email": "5/hour",
+        "verify_otp": "10/min",
+    },
+    # How many reverse proxies stand in front of the API. With 0, X-Forwarded-For is ignored: a client
+    # could send a new one with each request to escape the limits. Behind a proxy, 0 would count all
+    # clients as one, so set the real number there.
+    "NUM_PROXIES": int(os.environ.get("NUM_PROXIES", "0")),
 }
+
+# One-time codes and rate limits live in the cache. Local memory is private to each process, so
+# production uses Redis.
+CACHES = {
+    "default": {
+        "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+    }
+}
+
+OTP_TTL_SECONDS = 10 * 60
+OTP_MAX_ATTEMPTS = 5
+
+# The page that the password-reset email links to; uid and token are added as query parameters
+PASSWORD_RESET_URL = os.environ.get("PASSWORD_RESET_URL", "http://localhost:8000/api/v1/auth/reset-password/")
+
+DEFAULT_FROM_EMAIL = os.environ.get("DEFAULT_FROM_EMAIL", "noreply@seismicnet.com")
 
 # JWT Settings
 SIMPLE_JWT = {

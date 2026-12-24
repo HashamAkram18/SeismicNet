@@ -314,6 +314,16 @@ docker compose up
 
 Put the exported model in `exported_models/seismic_v1/` at the repository root first. Production settings refuse to start without `DJANGO_SECRET_KEY`, which signs the login tokens.
 
+These environment variables configure authentication in production. `docker-compose.yml` passes them on, and sets `CACHE_URL` itself:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_HOST_USER`, `EMAIL_HOST_PASSWORD`, `EMAIL_USE_TLS` | `localhost`, `25`, empty, empty, `false` | Mail server. One-time codes and reset links are sent by email only and never logged, so without a working server they reach nobody |
+| `DEFAULT_FROM_EMAIL` | `noreply@seismicnet.com` | Sender address |
+| `PASSWORD_RESET_URL` | `http://localhost:8000/api/v1/auth/reset-password/` | Page the reset email links to, with `uid` and `token` as query parameters. It must send them with `new_password` in a POST to `/api/v1/auth/reset-password/`; the project has no such page yet |
+| `CACHE_URL` | `redis://localhost:6379/1` | Redis database for one-time codes and rate limits. Login needs it |
+| `NUM_PROXIES` | `0` | Number of reverse proxies in front of the API. If it is too low, all clients share one rate limit; if it is too high, clients can evade it |
+
 ### Endpoints
 
 | Method | Path | Description |
@@ -324,6 +334,10 @@ Put the exported model in `exported_models/seismic_v1/` at the repository root f
 | GET | `/api/v1/health/` | Model load status |
 | POST | `/api/v1/auth/register/` | Create account |
 | POST | `/api/v1/auth/login/` | Obtain JWT tokens |
+| POST | `/api/v1/auth/forgot-password/` | Email a password-reset link |
+| POST | `/api/v1/auth/reset-password/` | Set a new password with the link's `uid` and `token` |
+| POST | `/api/v1/auth/request-otp/` | Email a one-time code |
+| POST | `/api/v1/auth/verify-otp/` | Check a one-time code |
 | GET | `/api/v1/auth/profile/` | User profile (JWT required) |
 | GET | `/swagger/` | Swagger UI |
 | GET | `/redoc/` | ReDoc UI |
@@ -331,6 +345,10 @@ Put the exported model in `exported_models/seismic_v1/` at the repository root f
 ### Authentication
 
 JWT authentication is required for the `/auth/profile/` endpoint. Obtain tokens via `/auth/login/` and include the `Authorization: Bearer <token>` header.
+
+A one-time code works once, for 10 minutes and at most 5 attempts. The login, one-time code and password-reset endpoints answer `429` when a client sends too many requests. The limits are in `api/api_config/settings/base.py`.
+
+In local development, emails are written to `api/sent_emails/` instead of being sent.
 
 ---
 

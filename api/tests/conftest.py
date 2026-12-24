@@ -12,6 +12,7 @@ sys.path.insert(0, os.path.abspath(repo_root))
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "api_config.settings.local")
 
 import django
+import pytest
 from django.conf import settings
 
 # Tests must not touch the developer's db.sqlite3
@@ -23,3 +24,11 @@ django.setup()
 from django.core.management import call_command
 
 call_command("migrate", "--run-syncdb", verbosity=0)
+
+from django.core.cache import cache
+
+
+@pytest.fixture(autouse=True)
+def _empty_cache():
+    """Start each test without the codes and request counts of the previous one."""
+    cache.clear()
